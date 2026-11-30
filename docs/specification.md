@@ -166,7 +166,7 @@ If the account's own identifier is unavailable, the user is the source of truth 
 
 Use `wab/<international-phone-number>/` for each newly assigned account. A device label, decryption key label, file size or arbitrary nickname cannot supply the account name. Process multiple selected accounts independently. A single source snapshot is sufficient if it contains their databases.
 
-The account choice is independent of the source platform. Future cross-device and iPhone imports should let the operator associate a backup with an existing number. WhatsApp supports changing the number of an existing account. A future Viewer workflow should let the operator explicitly associate the old and new numbers while retaining archive history. [WhatsApp Help Center](https://faq.whatsapp.com/1166321223998129/)
+The account choice is independent of the source platform. On December 1, 2026 the operator approved continuation from Android to iPhone within the existing account folder. A completed readable computer backup from the confirmed same number adds an iPhone source to that account. Regular WhatsApp and WhatsApp Business are selected independently. Native owner evidence must agree with the operator when present. Retain the previous Android history, attachment paths and receipts. Exact iPhone repeats reuse a capture. Both native histories must open in Viewer under one account, with offline replay from local inputs. Other accounts on either device remain independent. WhatsApp supports changing the number of an existing account. A future Viewer workflow should let the operator explicitly associate the old and new numbers while retaining archive history. [WhatsApp Help Center](https://faq.whatsapp.com/1166321223998129/)
 
 If the required database is unavailable, the operator manually switches accounts in WhatsApp, creates a fresh backup using the standard WhatsApp backup functionality, and performs another extraction. If both databases are available, switching accounts is unnecessary.
 
@@ -364,6 +364,7 @@ Run tests using synthetic data, including regression tests for standard WAB work
 | Source data integrity | On synthetic data, the SHA-256 hashes of stored source databases and media match before and after processing. |
 | Archive rebuild | Using synthetic data, perform normal sequential imports of saved packages into a new working directory without the phone. Obtain the expected conversations and available attachments. |
 | Viewer switching | Switch between two archives inside one Viewer. Concurrent tabs keep their selected chat data, media, search and account settings. |
+| Same-number move to iPhone | Preserve the existing managed account folder and its Android history. Open distinct iPhone captures in Viewer and reproduce them offline from confirmed local sources. Repeated identical input adds no source. |
 | iPhone beta | Provide a read-only check of a completed local iPhone backup and a documented application-specific archive and Viewer trial. Disclose synthetic test coverage and the absence of a real iPhone extraction. |
 | Fork delivery | Prepare English release notes, a workflow diagram, screenshot locations and independently reviewed GitHub draft PR. Publishing a tag or release requires a separate operator decision. |
 | Regressions | The existing Viewer opens the archive, performs searches, and displays attachments. Standard iOS backup support remains intact. |
@@ -372,13 +373,12 @@ For performance, record stage durations, file counts, and reported transfer payl
 
 ## 8. Further Development
 
-The managed archive workflow targets Android on a Mac via USB, with additional local Mac inputs. The fork includes multi-archive Viewer navigation and an iPhone beta using the existing standalone local-backup path. Real iPhone extraction has not been verified.
+The managed archive workflow targets Android on a Mac via USB, with additional local Mac inputs. The fork includes multi-archive Viewer navigation and iPhone beta support for standalone local backups and same-number Android-to-iPhone continuation. Real iPhone extraction has not been verified.
 
 Subsequent stages:
 
 - Snapshots of WhatsApp conversations on the Mac.
-- Managed source capture and receipt replay for iPhone backups.
-- Continuation of an archive when an account migrates between devices and platforms.
+- Other migration directions, changed phone numbers and unified cross-platform chat timelines.
 
 Plan implementation of these capabilities separately. Preserve the functionality of existing upstream iOS support.
 

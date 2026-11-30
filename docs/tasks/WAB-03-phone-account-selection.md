@@ -43,3 +43,5 @@ The independent reviewer accepted the implementation at the recorded checkpoint.
 WhatsApp lets an account change its phone number. The specification records future operator-confirmed linking of the old and new numbers in Viewer. Cross-device and iPhone additions to the same managed history also require a future extension to its current per-device receipts. [WhatsApp Help Center](https://faq.whatsapp.com/1166321223998129/), [WAB-03 requirement](../specification.md#wab-03-account-identification-and-working-archive-selection)
 
 The subsequent Samsung compatibility correction verified the larger database and its three change files on temporary copies. The owner of each database still selects the phone number at import. [Practical check](T07-native-increment-compatibility.md)
+
+December 1 follow-up: [T15](T15-managed-iphone-continuation.md) adds same-number Android-to-iPhone continuation using the existing Android archive.

@@ -6,13 +6,14 @@ This TerminalTitanium fork preview builds on upstream WhatsApp Backup Tools v0.8
 
 ## Highlights
 
-![Workflow from local sources through managed account archives to the Viewer](docs/images/fork-archive-workflow.svg)
+![The same account retains its Android history and gains an iPhone capture](docs/images/fork/account-continuity.svg)
 
 - **Android capture and offline import.** Save full and incremental databases, contacts, and cumulative device media from an authorized Android device. Select the owner, key, and associated source inputs separately for each account. Reuse saved input and confirmed attribution without reconnecting the phone.
 - **One routine update.** `wab-archiver update` captures once and processes the selected accounts, with per-account outcomes, report paths and source-transfer counts in a saved summary. A partial account failure is visible in both the summary and exit status.
 - **Conflicts are recorded, not silently resolved.** A successful database import with unresolved incoming attachment conflicts may now finish as `complete-with-conflicts`. The previous verified bytes survive; a conflicting attachment is omitted rather than associated with unverified bytes. Keep the receipts and CSVs for replay. Source corruption, failed transfers, and incomplete publication remain errors.
 - **Repeatable recovery.** Retained source inputs, confirmed selections, ordered receipts and omission evidence support offline rebuilds. Media inventory reports distinguish missing message attachments from unreferenced source files. Verified local Mac attachment mappings and avatar packages can be retained for future refreshes and replay.
 - **An account selector in Viewer.** Launch one local Viewer with a collection folder or multiple explicit roots. The account selector navigates to an independently scoped archive, keeping search, chats, media and settings separate. The existing single-archive invocation remains available.
+- **Continue the same account on iPhone.** `import-ios` adds a completed plaintext computer backup to the existing managed Android account selected by its confirmed phone number. Viewer keeps one account entry with separate Android and iPhone source histories. The retained source bytes and receipts support offline replay.
 - **An iPhone beta check.** Run the new read-only `check-ios-backup` command on a completed, unencrypted local iPhone backup. Regular WhatsApp and WhatsApp Business are selected separately. A compatible result shows aggregate database counts; it does not validate all media or guarantee a successful archive.
 
 ## Review and testing status
@@ -21,7 +22,7 @@ The code has automated coverage for repeated captures and imports, account isola
 
 Earlier Android field checks established useful archive workflows on the tested device, but did not establish complete attachment recovery. The remaining field acceptance is a routine two-account update and replay check on the intended device and archive layout. An earlier incomplete archive must not be silently migrated or treated as a successful receipt chain. Preserve originals and validate a separate copy first.
 
-**No extraction from a physical iPhone or iPad has yet been verified for this fork.** Synthetic iOS fixtures are not a device-compatibility guarantee. The iPhone path is a standalone beta, not managed Android capture/import/replay. The preflight does not unlock encrypted device backups. The existing password-based standalone archive backend remains available for the owner's known password, but real-device behavior is unverified.
+**No extraction from a physical iPhone or iPad has yet been verified for this fork.** Synthetic iOS fixtures are not a device-compatibility guarantee. The beta covers standalone viewing and continuation of an existing managed Android account from a completed readable iPhone computer backup. The preflight does not unlock encrypted device backups. The existing password-based standalone archive backend remains available for the owner's known password, but real-device behavior is unverified.
 
 ## Try the preview
 

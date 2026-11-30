@@ -23,6 +23,7 @@ If no subcommand is specified, `archive` is invoked by default.
 | Subcommand | Description |
 |---|---|
 | `archive` *(default)* | Ingest, decrypt, organize, and archive WhatsApp media and databases |
+| `import-ios` | Add a readable local iPhone capture to an existing confirmed managed Android account |
 | `check-ios-backup` | Read-only compatibility check for a completed local plaintext iPhone backup (beta) |
 | `import` | Build or update one Viewer archive from a captured Android snapshot offline |
 | `refresh-contacts` | Update the display names of one managed Android account from its saved device address book |
@@ -68,6 +69,28 @@ wab-archiver check-ios-backup --ios-backup "/path/to/completed/backup"
 
 Add `--business` to select the Business app instead of regular WhatsApp. This command does not create an archive or copy files. It reports the selected app's required iOS schema and aggregate chat/message counts, plus the presence of the optional contacts database. It returns a nonzero status for unsupported, encrypted, inaccessible or incomplete input. Media availability and full archive compatibility are not checked. See the [iPhone beta testing guide](setup-ios.md) for the standalone archive and Viewer steps. No physical iPhone extraction has been verified for this release.
 
+## Continue a managed account from an iPhone
+
+```sh
+wab-archiver import-ios --root "$COLLECTION" --device my-iphone --ios-backup "$IPHONE_BACKUP"
+```
+
+Use a completed, unencrypted local computer backup. The prompt lists existing accounts. Check the phone number in the selected iPhone app's Settings before entering it. For unattended use, pass that number with `--account`. Add `--business` for WhatsApp Business. A matching supported native owner preference is recorded when present. A conflicting owner or known attribution stops the import. Select a stable `--device` label to record which iPhone supplied the capture.
+
+The account continues at `wab/<number>/`. Its Android data stays at the original paths. Each distinct iPhone capture has a native archive under `.wab-import/ios/<capture-id>/` and a receipt identifying the app, owner, source label and UTC import time. The ID covers the selected app domain, retained database and media contents and their relative paths. A repeat with identical selected contents reuses that source. Missing attachments remain visible through the native iOS missing-media report when the database names them. A later capture can supply additional media.
+
+Viewer's **Source history** picker opens each capture inside the same selected account. Search and chats use the chosen native database. When both platforms contain a conversation, each source retains its copy. Keep `sources/.ios-captures/`, `sources/.ios-confirmations/`, all Android source folders and the account folder when backing up the collection.
+
+A full `replay` from a surviving managed account rebuilds all its retained iPhone captures alongside its Android history. To recover after losing the working account, supply successful Android receipt IDs in their original order and add `--include-ios`. Supply one `--receipt` for each Android selection.
+
+```sh
+wab-archiver replay --root "$COLLECTION" --device my-android --account "$ACCOUNT" \
+  --receipt "$FIRST_ANDROID_RECEIPT" --include-ios --output "$FRESH_DIRECTORY"
+```
+
+The destination must be fresh. Replay verifies the saved iPhone file contents against their capture hashes and compares the saved confirmations with the source receipts. When both an entire working archive and all evidence for a particular capture have been lost, completeness can only be checked against an independent collection backup.
+
+
 ## Import a captured Android account
 
 List the saved full-backup paths in a finalized snapshot. This works after disconnecting the phone.
@@ -90,7 +113,7 @@ For unattended operation, supply the number with `--account`. For example, `--ac
 
 `--no-increments` confirms a base-only selection when the same source root contains saved incremental backups.
 
-When you enter an existing number for a different base in the terminal, the program asks whether that base follows the account's current history. Press Enter to cancel or answer yes to proceed. With an explicit `--account`, use `--confirm-next` to approve that progression. Current managed imports and replay use the source device recorded for that history.
+When you enter an existing number for a different base in the terminal, the program asks whether that base follows the account's current history. Press Enter to cancel or answer yes to proceed. With an explicit `--account`, use `--confirm-next` to approve that progression. Android imports and replay use the original Android source device label. The separate `import-ios` command records the iPhone source label.
 
 Media defaults to the base's origin root. Repeat `--media-root ID` to confirm specific roots. The import records unresolved attachments. Run logs, receipts and any attachment reports are stored under `sources/<device>/logs/`.
 

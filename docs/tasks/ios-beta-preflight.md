@@ -27,3 +27,5 @@ Reviewed SHA-256: `wab_archiver/ios_preflight.py` = `973fab1d78d4d1185678cf2c58b
 ## Remaining work
 
 Collect voluntary real-device beta reports. No extraction from a physical iPhone was performed; synthetic tests do not prove physical-device compatibility, media completeness, or encrypted device backup compatibility. Managed iPhone capture/import/replay remains outside this task.
+
+December 1 follow-up: [T15](T15-managed-iphone-continuation.md) adds a separate managed entry point for completed, readable iPhone backups belonging to an existing Android account.

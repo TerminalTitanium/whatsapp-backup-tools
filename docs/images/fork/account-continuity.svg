@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="394" viewBox="0 0 680 394" role="img" aria-labelledby="title description">
+<title id="title">Account 1 moves to iPhone</title>
+<desc id="description">The user selects the same international number for an iPhone backup. The existing Account 1 archive then holds both the earlier Android history and the iPhone history as separately browsable sources. Account 2 keeps its Android history. Physical iPhone extraction is unverified.</desc>
+<g font-family="Arial, Helvetica, sans-serif">
+<rect x="1" y="1" width="678" height="392" rx="22" fill="#f7f6ef" stroke="#c7d1ca" stroke-width="2"/>
+<rect x="33" y="38" width="189" height="250" rx="27" fill="#536770" stroke="#91a5ad" stroke-width="2"/>
+<rect x="38" y="43" width="179" height="240" rx="23" fill="#1d333e"/>
+<rect x="43" y="48" width="169" height="230" rx="18" fill="#f2f6ef"/>
+<rect x="111.5" y="54" width="32" height="8" rx="4" fill="#102630"/>
+<rect x="99.14999999999999" y="270" width="56.699999999999996" height="3" rx="1.5" fill="#172c36"/>
+<rect x="221" y="97" width="3" height="31" rx="1.5" fill="#80949c"/>
+<text x="127.5" y="104" font-size="28" fill="#172c36" font-weight="700" text-anchor="middle">iPhone</text>
+<rect x="53" y="126" width="149" height="79" rx="11" fill="#fffef9" stroke="#cbd5cf" stroke-width="2"/>
+<circle cx="128" cy="146" r="12" fill="#83e9bc"/>
+<circle cx="128" cy="146" r="4.68" fill="#15594b"/>
+<text x="128" y="184" font-size="25" fill="#172c36" font-weight="700" text-anchor="middle">Account 1</text>
+<text x="127.5" y="238" font-size="20" fill="#4c6267" font-weight="400" text-anchor="middle">Local backup</text>
+<path d="M229 165h82" fill="none" stroke="#15594b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M 306 159 l 7 6 -7 6" fill="none" stroke="#15594b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<text x="333" y="45" font-size="17" fill="#4c6267" font-weight="700" text-anchor="start" letter-spacing="1.5">EXISTING ARCHIVES</text>
+<rect x="329" y="62" width="319" height="147" rx="15" fill="#e4f5ea" stroke="#83bca5" stroke-width="2"/>
+<circle cx="355" cy="91" r="14" fill="#83e9bc"/>
+<circle cx="355" cy="91" r="5.46" fill="#15594b"/>
+<text x="381" y="101" font-size="30" fill="#15594b" font-weight="700" text-anchor="start">Account 1</text>
+<path d="M352 130v42m0 -42h17m-17 42h17" fill="none" stroke="#659f88" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<text x="381" y="139" font-size="23" fill="#172c36" font-weight="400" text-anchor="start">Android history</text>
+<text x="381" y="181" font-size="23" fill="#172c36" font-weight="700" text-anchor="start">iPhone history</text>
+<rect x="329" y="224" width="319" height="81" rx="14" fill="#f0ebfb" stroke="#c4b4dd" stroke-width="2"/>
+<rect x="342" y="236" width="26" height="26" rx="3.5100000000000002" fill="#c8b9fc"/>
+<rect x="350.32" y="244.32" width="9.36" height="9.36" rx="1.2" fill="#473569"/>
+<text x="381" y="258" font-size="25" fill="#473569" font-weight="700" text-anchor="start">Account 2</text>
+<text x="381" y="287" font-size="21" fill="#4c6267" font-weight="400" text-anchor="start">Android history</text>
+<path d="M32 323h616" fill="none" stroke="#cbd5cf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+<text x="34" y="351" font-size="22" fill="#172c36" font-weight="700" text-anchor="start">Select Account 1 by its international phone number.</text>
+<text x="34" y="378" font-size="20" fill="#4c6267" font-weight="400" text-anchor="start">Beta · Physical iPhone extraction is unverified.</text>
+</g>
+</svg>

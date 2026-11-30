@@ -246,7 +246,9 @@ def _replay_selection(root, device_dir, receipt, target, history, report_dir, lo
         return summary
 
 
-def run_replay(root, device, account, output, *, receipts=None, debug=False) -> int:
+def run_replay(
+    root, device, account, output, *, receipts=None, debug=False, include_ios=False
+) -> int:
     """Replay successful selections, in order, into a fresh standalone Viewer archive."""
     root = Path(root).expanduser().resolve()
     started = time.monotonic()
@@ -269,9 +271,11 @@ def run_replay(root, device, account, output, *, receipts=None, debug=False) -> 
         selection._account_name(account, {}, root)
         dest = _destination(root, account, output)
         with selection._publication_lock(root):
-            if receipts is None:
-                original = selection._safe_child(root, f"wab/{account}")
-                state = importer._load_state(original, device, account)
+            full_history = receipts is None
+            original_target = None
+            if full_history:
+                original_target = selection._safe_child(root, f"wab/{account}")
+                state = importer._load_state(original_target, device, account)
                 if state["pending"]:
                     raise ValueError(
                         "The account has an unfinished import; finalize it before replay"
@@ -364,6 +368,18 @@ def run_replay(root, device, account, output, *, receipts=None, debug=False) -> 
                     },
                 )
                 report["avatars"] = importer.apply_saved_avatars(target, device_dir, account)
+                if full_history or include_ios:
+                    from .main import _get_version
+                    from .managed_ios import replay_sources
+
+                    report["ios_captures"] = replay_sources(
+                        root,
+                        target,
+                        account,
+                        _get_version(),
+                        original=original_target,
+                        require_ios=include_ios,
+                    )
                 _destination(root, account, output)
                 if os.name == "nt" and dest.exists():
                     # Windows cannot rename a directory over an existing empty directory.

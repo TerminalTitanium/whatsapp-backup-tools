@@ -11,6 +11,7 @@ from pathlib import Path
 
 from flask import Flask, redirect, render_template_string
 from wab_archiver.avatar_store import archive_account
+from wab_archiver.managed_ios import HISTORY, source_history
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
 from .db_cache import (
@@ -82,6 +83,9 @@ class Archive:
         self.mount = f"/archives/{digest}"
         self.url = base_path + self.mount + "/"
         self.label = root.name or str(root)
+        self.account = self
+        self.source_label = "Android"
+        self.sources = [self]
         self.available = True
         self.error = None
         self.app = None
@@ -127,15 +131,24 @@ class Archive:
     def metadata(self):
         return {"label": self.label, "url": self.url, "root": str(self.root), "error": self.error}
 
-    def initialize(self, archives, rescan):
+    def initialize(self, archives, mounts, rescan):
         with self.lock:
             if self.app is None and self.available:
                 try:
                     app = create_app(self.root, rescan=rescan, base_path=self.url.rstrip("/"))
                     app.config["ARCHIVE_COLLECTION"] = [archive.metadata() for archive in archives]
-                    app.config["ACTIVE_ARCHIVE"] = self.metadata()
+                    app.config["ACTIVE_ARCHIVE"] = self.account.metadata()
+                    if len(self.account.sources) > 1:
+                        app.config["SOURCE_HISTORY"] = [
+                            {
+                                "label": source.source_label,
+                                "url": source.url,
+                                "active": source is self,
+                            }
+                            for source in self.account.sources
+                        ]
                     app.extensions["viewer"].other_archive_roots = [
-                        archive.root for archive in archives if archive is not self
+                        archive.root for archive in mounts if archive is not self
                     ]
                     self.app = app
                 except (OSError, sqlite3.Error, ValueError, RuntimeError):
@@ -147,7 +160,7 @@ class Archive:
             return self.app
 
 
-def create_collection_app(roots: list[Path], *, rescan=False, base_path=""):
+def create_collection_app(roots: list[Path], *, rescan=False, base_path="", direct=False):
     """Serve independent Viewer contexts with no shared active-account state.
 
     The mount table is fixed at launch. An identifier is only a lookup key,
@@ -162,7 +175,25 @@ def create_collection_app(roots: list[Path], *, rescan=False, base_path=""):
         ):
             raise ValueError("Configured archive roots must not contain one another.")
     archives = [Archive(root, base_path) for root in unique_roots]
-    for archive in archives:
+    if direct:
+        (account,) = archives
+        account.mount = ""
+        account.url = base_path + "/"
+    mounts = list(archives)
+    for account in archives:
+        try:
+            for record in source_history(account.root):
+                source = Archive(account.root / HISTORY / record["id"], base_path)
+                source.account = account
+                source.source_label = f"iPhone · {record['app']} · {record['device']} · {record['imported_at'][:19]} UTC"
+                source.mount = account.mount + "/sources/" + record["id"]
+                source.url = base_path + source.mount + "/"
+                account.sources.append(source)
+                mounts.append(source)
+        except (OSError, ValueError, RuntimeError) as exc:
+            account.available = False
+            account.error = str(exc)
+    for archive in mounts:
         try:
             archive.check()
         except (OSError, ValueError, RuntimeError) as exc:
@@ -173,7 +204,7 @@ def create_collection_app(roots: list[Path], *, rescan=False, base_path=""):
     # Do not open two configured accounts that share a mutable SQLite file
     # through hard links. Canonical-path checks alone cannot detect hard links.
     owners = {}
-    for archive in archives:
+    for archive in mounts:
         if archive.available:
             for path in archive.databases:
                 if not path.is_file():
@@ -230,14 +261,14 @@ def create_collection_app(roots: list[Path], *, rescan=False, base_path=""):
             )
 
         def dispatch(environ, start_response):
-            app = archive.initialize(archives, rescan) if archive.root.is_dir() else None
+            app = archive.initialize(archives, mounts, rescan) if archive.root.is_dir() else None
             return (app or unavailable)(environ, start_response)
 
         return dispatch
 
     shell.wsgi_app = DispatcherMiddleware(
-        shell.wsgi_app,
-        {archive.mount: mount_application(archive) for archive in archives},
+        mount_application(archives[0]) if direct else shell.wsgi_app,
+        {archive.mount: mount_application(archive) for archive in mounts if archive.mount},
     )
     if base_path:
         shell.wsgi_app = BasePathMiddleware(shell.wsgi_app, base_path)

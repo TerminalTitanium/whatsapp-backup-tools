@@ -1,6 +1,8 @@
 # Session handoff — WAB development coordinator
 
-**Current fork candidate.** Independent review accepted T13 routine updates and legacy conflict recovery, T14 single-Viewer switching and the iPhone synthetic beta. Real A/B switching and a fresh B replay passed on disposable copies. A later real hardware capture and clean physical Mac remain open field checks. Follow the [T13 release handoff](tasks/T13-routine-update.md) for current verification and field limits. The operator authorized a draft PR in the fork. Publication remains a separate decision.
+**December 1 follow-up.** [T15 managed iPhone continuation](tasks/T15-managed-iphone-continuation.md) records the subsequent account-continuity implementation, review and offline recovery checks. See the [first-run guide](first-run.md) for setup and the mixed-account Viewer.
+
+**November 30 fork candidate.** Independent review accepted T13 routine updates and legacy conflict recovery, T14 single-Viewer switching and the iPhone synthetic beta. Real A/B switching and a fresh B replay passed on disposable copies. A later real hardware capture and clean physical Mac remain open field checks. Follow the [T13 release handoff](tasks/T13-routine-update.md) for current verification and field limits. The operator authorized a draft PR in the fork. Publication remains a separate decision.
 
 **Prior checkpoint — 2026-11-30.** The operator stopped further manual missing-attachment searches. Keep the saved originals, recovered files, both B archives and all reports; do not resume searches implicitly. The [pre-production checkpoint and release assessment](tasks/pre-production-checkpoint-2026-11-30.md) supersedes the older sequencing notes below. A retained local source checkpoint includes the uncommitted work and latest task records, with a reconstruction check. No Git publication or real-data modification was performed.
 

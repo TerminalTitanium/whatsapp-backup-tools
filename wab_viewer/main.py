@@ -344,7 +344,16 @@ def main():
         output_root = Path(args.output_root).expanduser().resolve()
         validate_output_root(output_root)
         print(f"[wab_viewer] Opening archive: {output_root}")
-        app = create_app(output_root, rescan=args.rescan, base_path=base_path)
+        from wab_archiver.managed_ios import HISTORY
+
+        if (output_root / HISTORY).exists():
+            from .archive_collection import create_collection_app
+
+            app = create_collection_app(
+                [output_root], rescan=args.rescan, base_path=base_path, direct=True
+            )
+        else:
+            app = create_app(output_root, rescan=args.rescan, base_path=base_path)
 
     url = f"http://{args.host}:{args.port}{base_path}"
     print(f"[wab_viewer] Starting server at {url}")

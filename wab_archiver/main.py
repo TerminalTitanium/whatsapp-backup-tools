@@ -2054,6 +2054,7 @@ _KNOWN_COMMANDS = frozenset(
         "capture-avatars",
         "refresh-avatars",
         "check-ios-backup",
+        "import-ios",
     }
 )
 
@@ -2096,6 +2097,7 @@ def parse_args() -> argparse.Namespace:
         "capture-avatars",
         "refresh-avatars",
         "check-ios-backup",
+        "import-ios",
     )
     if _config_path is None and not _skip_config_detect:
         _candidates = []
@@ -2568,6 +2570,11 @@ def parse_args() -> argparse.Namespace:
         "replay",
         help="Rebuild a Viewer archive offline from successful account imports.",
     )
+    replay_p.add_argument(
+        "--include-ios",
+        action="store_true",
+        help="With explicit Android receipts, also rebuild all retained iPhone captures for this account.",
+    )
     replay_p.add_argument("--root", required=True, metavar="PATH", help="Source collection folder.")
     replay_p.add_argument("--device", required=True, metavar="LABEL", help="Captured device label.")
     replay_p.add_argument(
@@ -2667,6 +2674,17 @@ def parse_args() -> argparse.Namespace:
         help="Saved candidate mappings or explicit attachment choices to verify.",
     )
 
+    ios_import = subs.add_parser(
+        "import-ios", help="Add a completed, readable iPhone backup to an existing managed account."
+    )
+    ios_import.add_argument("--root", required=True, help="Managed collection root")
+    ios_import.add_argument("--device", required=True, help="Source iPhone label for the receipt")
+    ios_import.add_argument(
+        "--account", help="Owning international phone number (prompt if omitted)"
+    )
+    ios_import.add_argument("--ios-backup", required=True, help="Completed local iPhone backup")
+    ios_import.add_argument("--business", action="store_true", help="Select WhatsApp Business")
+
     ios_check = subs.add_parser(
         "check-ios-backup",
         help="Check a selected local iPhone backup without creating an archive (beta).",
@@ -2714,6 +2732,7 @@ def parse_args() -> argparse.Namespace:
         "capture-avatars",
         "refresh-avatars",
         "check-ios-backup",
+        "import-ios",
     ):
         return args
 
@@ -3767,6 +3786,8 @@ def run_forward_mode(
                 if os.path.isfile(p)
             ],
         }
+    if getattr(args, "command", None) == "import-ios":
+        return {"copied": stats["copied"], "missing": stats["missing"], "errors": stats["warnings"]}
 
 
 def main():
@@ -3776,6 +3797,10 @@ def main():
                 with contextlib.suppress(Exception):
                     stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
+    if args.command == "import-ios":
+        from .managed_ios import run_import_ios
+
+        raise SystemExit(run_import_ios(args, _get_version()))
     if args.command == "check-ios-backup":
         from .ios_preflight import run_check_ios_backup
 
@@ -3842,6 +3867,7 @@ def main():
                 args.account,
                 args.output,
                 receipts=args.receipts,
+                include_ios=args.include_ios,
                 debug=args.debug,
             )
         )

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="366" viewBox="0 0 680 366" role="img" aria-labelledby="title description">
+<title id="title">Two WhatsApp accounts on one Android phone</title>
+<desc id="description">A single Android phone contains two native WhatsApp accounts. One USB capture supplies their backups. After owner confirmation, each goes into its own account archive on the computer.</desc>
+<g font-family="Arial, Helvetica, sans-serif">
+<rect x="1" y="1" width="678" height="364" rx="22" fill="#102630" stroke="#39505a" stroke-width="2"/>
+<rect x="34" y="27" width="214" height="310" rx="27" fill="#536770" stroke="#91a5ad" stroke-width="2"/>
+<rect x="39" y="32" width="204" height="300" rx="23" fill="#1d333e"/>
+<rect x="44" y="37" width="194" height="290" rx="18" fill="#f2f6ef"/>
+<circle cx="141.0" cy="45" r="3.4" fill="#172c36"/>
+<rect x="108.89999999999999" y="319" width="64.2" height="3" rx="1.5" fill="#172c36"/>
+<rect x="247" y="86" width="3" height="31" rx="1.5" fill="#80949c"/>
+<text x="141" y="88" font-size="30" fill="#172c36" font-weight="700" text-anchor="middle">WhatsApp</text>
+<text x="141" y="116" font-size="21" fill="#4c6267" font-weight="400" text-anchor="middle">on Android</text>
+<rect x="54" y="151" width="174" height="47" rx="12" fill="#fffef9" stroke="#c8d5cd" stroke-width="1.5"/>
+<circle cx="77" cy="175" r="12" fill="#83e9bc"/>
+<circle cx="77" cy="175" r="4.68" fill="#15594b"/>
+<text x="98" y="183" font-size="23" fill="#172c36" font-weight="700" text-anchor="start">Account 1</text>
+<rect x="54" y="210" width="174" height="47" rx="12" fill="#fffef9" stroke="#c8d5cd" stroke-width="1.5"/>
+<rect x="65" y="222" width="24" height="24" rx="3.24" fill="#c8b9fc"/>
+<rect x="72.68" y="229.68" width="8.64" height="8.64" rx="1.2" fill="#473569"/>
+<text x="98" y="242" font-size="23" fill="#172c36" font-weight="700" text-anchor="start">Account 2</text>
+<path d="M141 338v6q0 7 7 7h126q10 0 10 -10V127q0 -11 11 -11h44" fill="none" stroke="#aac4c5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M284 251h55" fill="none" stroke="#aac4c5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="284" cy="251" r="4.2" fill="#aac4c5"/>
+<path d="M 335 110 l 7 6 -7 6" fill="none" stroke="#83e9bc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M 335 245 l 7 6 -7 6" fill="none" stroke="#c8b9fc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+<text x="365" y="51" font-size="17" fill="#aac4c5" font-weight="700" text-anchor="start" letter-spacing="1.5">YOUR ACCOUNT ARCHIVES</text>
+<path d="M365 77 h77.76 l10 10 h182.24 q9 0 9 9 v66 q0 9 -9 9 h-270 q-9 0 -9 -9 v-76 q0 -9 9 -9z" fill="#83e9bc" stroke="#15594b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="379" cy="130" r="13" fill="#83e9bc"/>
+<circle cx="379" cy="130" r="5.07" fill="#15594b"/>
+<text x="404" y="132" font-size="29" fill="#15594b" font-weight="700" text-anchor="start">Account 1</text>
+<text x="404" y="157" font-size="21" fill="#15594b" font-weight="400" text-anchor="start">Android history</text>
+<path d="M365 212 h77.76 l10 10 h182.24 q9 0 9 9 v66 q0 9 -9 9 h-270 q-9 0 -9 -9 v-76 q0 -9 9 -9z" fill="#c8b9fc" stroke="#473569" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="366" y="252" width="26" height="26" rx="3.5100000000000002" fill="#c8b9fc"/>
+<rect x="374.32" y="260.32" width="9.36" height="9.36" rx="1.2" fill="#473569"/>
+<text x="404" y="267" font-size="29" fill="#473569" font-weight="700" text-anchor="start">Account 2</text>
+<text x="404" y="292" font-size="21" fill="#473569" font-weight="400" text-anchor="start">Android history</text>
+</g>
+</svg>

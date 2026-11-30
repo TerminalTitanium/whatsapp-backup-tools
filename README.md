@@ -2,97 +2,81 @@
 
 # WhatsApp Backup Tools · TerminalTitanium fork
 
-Capture an Android phone once, unplug it, and keep a separate, searchable archive for each WhatsApp account. Open one local Viewer to move between accounts. If two attachment candidates disagree, the archive keeps the conversation and records which attachment it could not verify.
+**Keep your WhatsApp history on your computer — even after you change phones.**
 
-**Fork preview for review · Python 3.11+ · Android USB capture on macOS.** The iPhone workflow is a separate beta for existing local backups. Extraction from a real iPhone has not yet been tried for this fork.
+Make a local archive of your own chats, photos, videos, documents and voice messages. Read and search it in your browser without your phone connected or a WhatsApp login. Keep the archive and its source backups under your control.
 
-[Install the preview](#install-the-preview) · [Update two accounts](#update-two-accounts) · [Test an iPhone backup](#test-an-iphone-backup) · [Fork release notes](RELEASE_NOTES.md)
+[Start here: first archive on a Mac](docs/first-run.md) · [Moving to iPhone](docs/first-run.md#when-you-move-to-an-iphone) · [Viewer guide](docs/viewer/index.md) · [All commands](docs/archiver/command-reference.md) · [What's new in the fork](RELEASE_NOTES.md)
 
-## Install the preview
+> **Preview for review.** The main workflow is an Android phone connected to a Mac by USB. iPhone backup reading is in beta: tested with synthetic backup files, not yet verified on a physical iPhone. Install the fork from GitHub rather than the upstream PyPI package.
 
-Use the review branch to build the fork in a fresh virtual environment. The commands below use a macOS terminal with Git and Python 3.11 or newer. If you already checked out the draft PR locally, start at the virtual environment step in that checkout.
+## Why use this fork?
 
-```sh
-git clone --branch release/managed-archive-preview https://github.com/TerminalTitanium/whatsapp-backup-tools.git
-cd whatsapp-backup-tools
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-wab-archiver --version
-wab-viewer --version
-```
+### One phone, two WhatsApp accounts
 
-Both commands should report **0.80+terminaltitanium.1**. The fork preview is distributed through GitHub. The unqualified package name on PyPI installs the upstream distribution.
+![One Android phone contains two WhatsApp accounts. One USB capture feeds separate Account 1 and Account 2 archives.](docs/images/fork/one-phone-two-accounts.svg)
 
-<details>
-<summary>Build and install the fork wheel</summary>
+Whether you keep personal and work accounts or just one account, capture the phone once. Choose which backups belong to each account. Each account gets its own archive, media and search results; one Viewer lets you switch between them.
 
-From this checkout with the virtual environment active, build a wheel for the reviewed source. The build downloads dependencies where needed.
+### Change phones, keep your account archive
 
-```sh
-python -m pip wheel --no-deps --wheel-dir dist .
-```
+![Account 1 gains an iPhone history alongside its Android history. Account 2 keeps its own Android history.](docs/images/fork/account-continuity.svg)
 
-In a fresh virtual environment, point pip at the wheel you built. Replace the directory in this example with its actual location.
+When the same WhatsApp number moves to an iPhone, you can add a readable local iPhone backup to that existing account archive. Both histories remain available under the same account. Each source has its own timeline and search, not a merged, cross-platform conversation database. An exact repeat of an iPhone import reuses that backup. The tool does not migrate WhatsApp itself to another phone. [Try this beta workflow](docs/first-run.md#when-you-move-to-an-iphone).
 
-```sh
-python -m pip install "/path/to/dist/whatsapp_backup_tools-0.80+terminaltitanium.1-py3-none-any.whl"
-wab-archiver --version
-wab-viewer --version
-```
+### Back up once, update later
 
-</details>
+![Choose a full Android backup and its updates, inspect the local preview, confirm the owner’s international number and retain the inputs for offline replay.](docs/images/fork/capture-and-replay.svg)
 
-## Update two accounts
+The fork separates copies of the original phone backups from the archives you open every day. Subsequent Android updates reuse previously captured files. If you need to rebuild an archive, its saved sources and import records let you do that offline, without reconnecting the phone.
 
-1. Prepare the phone's WhatsApp backup and authorize USB debugging on your Mac. Have the local decryption key file for each encrypted backup available. Use the same device label for later captures of this phone. [Android setup](docs/archiver/setup-android.md)
-2. Create a collection directory. Connect the phone and start the update from an interactive terminal.
+### Keep your history useful
 
-   ```sh
-   mkdir -p "$HOME/WhatsApp-Archive"
-   wab-archiver update --root "$HOME/WhatsApp-Archive" --device phone
-   ```
+- Browse conversations, search messages, look through a media gallery, play voice notes and view call history in the local Viewer.
+- Keep previously archived messages and verified media when later Android backups omit them. Conflicting attachment candidates are reported, not silently substituted.
+- Optionally restore missing attachments from verified local Mac files and refresh contact names or avatars without moving already archived attachments.
 
-3. If prompted, select the full backups for accounts A and B. For each selection, provide its key file when needed, confirm which increments belong with it, and identify the owner by international phone number. A successful decryption establishes that the key fits the database. Use the local preview to check which account owns it. If only one account has a backup on the phone, you can update that account on its own.
-4. Open the collection after the update. Choose an archive, browse or search its chats, then use the archive selector to open the other account. The default address is `http://127.0.0.1:5000`.
+![Illustrated Viewer with Account 1 selected, Account 2 available, and a sample conversation open in Account 1’s iPhone history.](docs/images/fork/local-viewer.svg)
 
-   ```sh
-   wab-viewer --collection "$HOME/WhatsApp-Archive/wab"
-   ```
+![A verified file returns to its original message. A local avatar is matched to the account and exact contact or group. Other contacts use initials.](docs/images/fork/optional-media.svg)
 
-For the next update, stop Viewer, connect the same phone, and repeat the update command. An exact repeat can reuse confirmed attribution and keys. A new full backup can join an existing account's history after confirmation. The update prints a summary and saves it as `sources/phone/logs/<snapshot>/update-summary.json`. Inspect each account's status and its report paths there. You can disconnect the phone and use a saved snapshot for an offline import or rebuild. [Archiver command reference](docs/archiver/command-reference.md)
+## Make your first archive
 
-## How the archive fits together
+**New to the command line?** Follow the [step-by-step Mac guide](docs/first-run.md). It explains how to install Python and the Android USB tools, set up the fork, prepare your own WhatsApp backup, start the update and open your archive. All main commands can be pasted as written.
 
-![Android device snapshots feed separate account archives. Verified Mac attachments and avatars are optional inputs. An existing iPhone backup has a separate standalone beta path. One local Viewer can open distinct archive roots.](docs/images/fork-archive-workflow.svg)
+Already installed the fork and prepared your phone? These are the two commands you will return to, after activating the tools as described in the guide.
 
-- **Sources** contain dated Android database snapshots, contacts, a cumulative media inventory and saved files. Import selects the full database, key and associated increments for one owner. Replay uses the retained sources and ordered receipts to rebuild that account in an empty destination.
-- **Working archives** live under `wab/<international-number>/`. Each keeps its own chat database, search index and attachment paths. A conflict-only result can finish as `complete-with-conflicts`. Viewer can open the archive and a later update can continue. The CSV report preserves the unresolved attachment and its reason. Source failures or unreadable databases can still leave an update incomplete.
-- **Optional Mac inputs** have separate uses. A confirmed attachment mapping connects local bytes to a particular message. An avatar package connects a portrait to a particular account and contact or group. Names and avatars can be refreshed while existing attachment paths stay stable. [Recovery and avatar commands](docs/archiver/command-reference.md)
-- **Viewer** can open one archive, discover archives under the collection's `wab/` directory, or take explicit roots from different directories. To open two named roots, run `wab-viewer "/path/to/archive-A" --archive "/path/to/archive-B"`. Each archive has its own chats, search results and media. [Viewer guide](docs/viewer/index.md)
-
-## Test an iPhone backup
-
-The standalone iOS path reads a completed local Finder, Apple Devices or iTunes backup. **Real iPhone extraction has not been tried for this fork.** Synthetic backups exercise regular WhatsApp and WhatsApp Business. To help test, use a private copy of your own backup and select the individual directory containing `Manifest.plist` and `Manifest.db`.
+Connect and authorize your Android phone. Create the archive folder and copy the phone's available backups:
 
 ```sh
-wab-archiver check-ios-backup --ios-backup "/path/to/completed/backup"
+mkdir -m 700 -p "$HOME/WhatsApp-Archive"
+wab-archiver update --root "$HOME/WhatsApp-Archive" --device my-android
 ```
 
-The read-only check accepts unencrypted device backups and reports aggregate counts. If it succeeds, follow the beta guide to build a **new standalone archive** outside the backup, open it in Viewer, and check a known chat, search result and attachment. Add `--business` for WhatsApp Business and choose a separate destination. The guide covers encrypted backups and how to share a redacted result. [iPhone beta testing guide](docs/archiver/setup-ios.md)
+`my-android` is simply your name for this physical phone. You can paste these commands unchanged. Wait until the update finishes, following any account selection questions in Terminal.
 
-## Screenshot slots
+Open the saved conversations in your browser:
 
-Reserved for screenshots made with example accounts and synthetic conversations. The paths below are planned filenames. See the [screenshot plan](docs/images/fork/README.md).
+```sh
+wab-viewer --collection "$HOME/WhatsApp-Archive/wab"
+```
 
-| Planned screenshot | What it will show | Reserved path |
-| --- | --- | --- |
-| Switch archives | Two example account archives in one Viewer, with the archive selector visible | `docs/images/fork/archive-switcher.png` |
-| Browse a conversation | A synthetic chat with one verified photo and a sample contact avatar | `docs/images/fork/conversation.png` |
-| Review an update | A two-account summary showing an unresolved attachment count and per-account status | `docs/images/fork/update-summary.png` |
+Use the Account selector to choose the archive you want to read. For an account with both Android and iPhone history, use Source history to choose which one to browse. Press Control–C in Terminal to stop Viewer before the next update.
+
+Your copy of the phone's data and the readable archive both live in `WhatsApp-Archive` in your Mac home folder. Keep both folders for future updates and recovery. You can use a different storage location later; the first-time guide intentionally uses one consistent location.
+
+## More ways to use it
+
+| I want to… | Guide |
+| --- | --- |
+| Understand or customize the Android update | [Android setup](docs/archiver/setup-android.md) · [Archiver commands](docs/archiver/command-reference.md) |
+| Rebuild an archive or recover missing attachments | [Reports, recovery and replay](docs/archiver/command-reference.md) |
+| Test a standalone iPhone or iPad archive | [iOS beta guide](docs/archiver/setup-ios.md) |
+| Open an existing archive, search or use multiple archives | [Viewer guide](docs/viewer/index.md) |
+| Review the preview's changes and testing limits | [Fork release notes](RELEASE_NOTES.md) |
 
 ## Upstream and license
 
-This fork builds on **auanasgheps' WhatsApp Backup Tools**, which provides the Archiver, Viewer, and core Android and iOS backup handling. The project is licensed under **GPL-3.0-or-later**. WhatsApp Backup Tools is independent of WhatsApp. [Upstream repository](https://github.com/auanasgheps/whatsapp-backup-tools) · [License](LICENSE)
+This fork builds on [auanasgheps' WhatsApp Backup Tools](https://github.com/auanasgheps/whatsapp-backup-tools), which provides the Archiver, Viewer, and core Android and iOS backup handling. It adds the managed capture, per-account archive, offline rebuild, and account continuity workflows described above. The project is licensed under [GPL-3.0-or-later](LICENSE) and is independent of WhatsApp.
 
 Upstream credits include Wa_Immich_Tagger for Android query inspiration, whatsapp-chat-exporter for the iOS reading approach, wa-crypt-tools and iphone-backup-decrypt for decryption, Pico CSS for Viewer styling, and wa-proto and Baileys for protocol references. [Upstream acknowledgments](https://github.com/auanasgheps/whatsapp-backup-tools/tree/0ad5ff994382b28656e47946b8c29506972dfcff#credits-and-thanks)

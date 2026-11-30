@@ -1299,4 +1299,5 @@ def index():
         schema_alert=current_app.config.get("SCHEMA_ALERT"),
         archives=current_app.config.get("ARCHIVE_COLLECTION"),
         active_archive=current_app.config.get("ACTIVE_ARCHIVE"),
+        source_history=current_app.config.get("SOURCE_HISTORY"),
     )

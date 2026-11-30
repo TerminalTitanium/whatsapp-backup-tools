@@ -62,7 +62,9 @@ wab-viewer --collection "$COLLECTION/wab"
 
 Use the account selector in the header to open another archive. Each account has a distinct URL. Bookmarks, browser history and separate tabs can therefore keep different archives open. To select named locations explicitly, use `wab-viewer /path/to/first --archive /path/to/second`. Add another `--archive` for each additional root. Archive databases and account directories must be independent.
 
-Viewer discovers the collection at startup. Restart it to pick up newly added account roots. Stop it before updating an archive in use.
+For an account that moved to iPhone, **Source history** selects its Android archive or a particular iPhone capture. Each view has its own native chat list, messages, media and search. The account also opens directly with `wab-viewer "/path/to/account"`. [Import a local iPhone backup](../archiver/command-reference.md#continue-a-managed-account-from-an-iphone)
+
+Viewer discovers accounts and source histories at startup. Restart it to pick up newly added account roots. Stop it before updating an archive in use.
 
 ## How It Works
 

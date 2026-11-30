@@ -4,7 +4,7 @@
 
 This release includes the existing standalone iOS archive and Viewer workflow and a new read-only backup check. The workflow has been exercised with synthetic iOS backup fixtures; **no extraction from a physical iPhone has yet been performed or verified for this release**. iPhone and iPad owners are invited to test their own local backups and report compatibility.
 
-The managed Android `capture`, `import`, and `replay` commands do not support iOS input. Do not combine an iOS test archive with an existing managed account or archive from another device.
+Choose **Continue an existing account** below when your WhatsApp account moved from Android to iPhone with the same number. A first-time iPhone-only archive uses the standalone workflow.
 
 ## 1. Select a completed local backup
 
@@ -32,6 +32,18 @@ For WhatsApp Business, add `--business`. A backup may contain both apps; the che
 For an unencrypted backup, the check validates the selected app's required iOS schema and prints aggregate chat and message counts and whether `ContactsV2.sqlite` is present. It does not write an archive, copy files, print contact identifiers or message text, or check media completeness. A readable result does not establish archive compatibility or complete data coverage. An incompatible database, incomplete backup, or separately stored nonempty chat database write-ahead log yields a nonzero exit status; please report that outcome.
 
 For an encrypted device backup, the check detects encryption and stops with a nonzero exit status without unlocking it. The existing standalone archive command has a password-based backend for the owner's known backup password; that capability has not been validated on a physical iPhone in this release. Do not upload your backup or share any password.
+
+## Continue an existing account
+
+Close Viewer. Select the individual completed, unencrypted computer backup and run the following command. Replace the two paths with your collection root and backup folder. Use a stable short label for this physical iPhone.
+
+```sh
+wab-archiver import-ios --root "/path/to/collection" --device my-iphone --ios-backup "/path/to/completed/backup"
+```
+
+Enter the owning international number shown in the selected iPhone app's Settings. For an unattended run, pass the same number with `--account`. Add `--business` for WhatsApp Business. The target must already have a successful managed Android import for that number. If available, the selected app's native owner preferences must agree with the operator's choice.
+
+Open `wab-viewer --collection "/path/to/collection/wab"`. **Account** selects the phone number. **Source history** switches between Android and each iPhone capture within that account. Chat lists and search use the selected source. A conversation transferred between phones may appear in both sources. Reimporting identical selected content reuses its capture. The original iPhone backup may be disconnected after import. Keep the whole collection, including the hidden folders inside `sources`, for offline recovery. [Offline recovery commands](command-reference.md#continue-a-managed-account-from-an-iphone)
 
 ## 3. Build a standalone test archive
 

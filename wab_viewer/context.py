@@ -188,6 +188,8 @@ def collection_media_path_allowed(ctx, path: Path) -> bool:
         return True
     try:
         resolved = path.resolve()
+        if resolved.is_relative_to(ctx.output_root / ".wab-import"):
+            return False
         if not any(
             resolved.is_relative_to(root) for root in _discover_allowed_media_roots(ctx.output_root)
         ):
@@ -197,6 +199,11 @@ def collection_media_path_allowed(ctx, path: Path) -> bool:
             for root in other_roots
             for media_root in _discover_allowed_media_roots(root)
             if not media_root.is_relative_to(ctx.output_root)
+            and not (
+                media_root == root
+                and ctx.output_root.is_relative_to(root)
+                and resolved.is_relative_to(ctx.output_root)
+            )
         )
     except (OSError, ValueError, RuntimeError):
         return False
