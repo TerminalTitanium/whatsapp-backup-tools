@@ -6,7 +6,7 @@ from contextlib import closing
 from tests.archiver.test_capture import STD, FakeDevice, _capture, _snapshots
 from tests.e2e.test_offline_account_import import PRIMARY_PHONE, _base, _import
 from tests.e2e.test_offline_increment_replay import _replay
-from wab_viewer.main import create_app
+from tests.e2e.viewer_client import archive_client
 
 
 def test_native_lid_labels_survive_old_and_missing_observations_and_replay(tmp_path):
@@ -33,7 +33,7 @@ def test_native_lid_labels_survive_old_and_missing_observations_and_replay(tmp_p
     options = ("--base", "databases/whatsapp/msgstore.db", "--account", PRIMARY_PHONE)
 
     def display(archive):
-        with create_app(archive).test_client() as client:
+        with archive_client(archive) as client:
             (chat,) = client.get("/api/chats").get_json()
             assert chat["id"] == jid and chat["phone_number"] == ""
             return chat["display_name"]

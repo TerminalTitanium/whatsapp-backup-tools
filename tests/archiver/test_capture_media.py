@@ -429,6 +429,24 @@ class TestResumedCapture:
 
 
 class TestMediaProblems:
+    @pytest.mark.parametrize("invalid", ['quoted "name".jpg', "CON.jpg", "C:stream", "name."])
+    def test_unrepresentable_windows_media_reported_without_silent_rename(self, root, invalid):
+        rel = f"WhatsApp Images/{invalid}"
+        media = _media()
+        media[f"{MSTD}/{rel}"] = (b"unsupported name", T0)
+        # Exercise the same validation on POSIX runners as on Windows.
+        check = capture._capture_path_problem
+        with patch(
+            "wab_archiver.capture._capture_path_problem",
+            side_effect=lambda p: check(p, windows=True),
+        ):
+            run = Run(root, _device(media))
+        assert run.rc == 1 and run.counts["errors"] == 1
+        assert run.manifest["status"] == "incomplete"
+        assert (f"{MSTD}/{rel}") not in run.media_pulls
+        assert ("whatsapp", rel) not in _inventory(run.device_dir)
+        assert "source name cannot be represented on Windows" in run.log
+
     @pytest.mark.parametrize("basis", BASES)
     def test_changed_remote_file_is_conflict_and_previous_bytes_kept(self, root, basis):
         first = _first(root, basis)

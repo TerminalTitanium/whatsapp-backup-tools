@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 
 from flask import Blueprint, jsonify, request
 
@@ -140,14 +139,9 @@ def api_messages():
             )
         if rows:
             _maybe_start_indexing(
+                ctx,
                 chat_id,
                 chat_type,
-                ctx.get_cache(),
-                ctx.source_type,
-                ctx.wa_db_path,
-                ctx.output_root,
-                ctx.indexing_state,
-                ctx.indexing_lock,
                 android_chat_filter=(chat_pred, chat_params) if ctx.caps.managed_android else None,
             )
             if ctx.source_type == "android" and rows:
@@ -414,14 +408,9 @@ def api_messages():
 
     if b_val is None and a_val is None:
         _maybe_start_indexing(
+            ctx,
             chat_id,
             chat_type,
-            ctx.get_cache(),
-            ctx.source_type,
-            ctx.wa_db_path,
-            ctx.output_root,
-            ctx.indexing_state,
-            ctx.indexing_lock,
             android_chat_filter=(chat_pred, chat_params) if ctx.caps.managed_android else None,
         )
 
@@ -543,11 +532,7 @@ def api_messages():
     _resolve_quoted_msg_ids(rows, ctx.source_type, conn, pres)
 
     if b_val is None and a_val is None:
-        threading.Thread(
-            target=_backfill_recent_messages,
-            args=(ctx.archive_db_path, [dict(r) for r in rows]),
-            daemon=True,
-        ).start()
+        ctx.start_worker(_backfill_recent_messages, ctx.archive_db_path, [dict(r) for r in rows])
 
     descending = a_val is None
     live_calls, pres_calls = _fetch_chat_calls_for_window(

@@ -10,8 +10,8 @@ from tests.archiver.test_capture_media import MSTD, T0
 from tests.e2e.test_offline_account_import import PRIMARY_PHONE, _import
 from tests.e2e.test_offline_increment_replay import _replay
 from tests.e2e.test_stable_android_paths import FIRST, SECOND, _database
+from tests.e2e.viewer_client import archive_client
 from wab_archiver.offline_mac_media import recover_media
-from wab_viewer.main import create_app
 
 BASE = "databases/whatsapp/msgstore.db"
 MAC = "WhatsApp Documents/from-mac/shared.jpg"
@@ -41,7 +41,7 @@ def _run(root, snapshot, *options):
 
 
 def _photos(target):
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         (group,) = viewer.get("/api/chats").get_json()
         messages = viewer.get(
             "/api/messages", query_string={"chat_type": "group", "chat_id": group["id"]}

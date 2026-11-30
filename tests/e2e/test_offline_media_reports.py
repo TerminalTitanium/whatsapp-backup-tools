@@ -29,12 +29,16 @@ def _latest(root, account):
 
 
 def test_account_update_preserves_peer_reference_and_prior_reports(tmp_path):
-    source = "Media/" + FILENAME
+    # The capture keeps exact remote names, so materialized media must be a
+    # valid filename on every runner. The missing-only report below still
+    # exercises escaped double quotes, commas and Unicode in CSV.
+    filename = "WhatsApp Images/Музыкa, 'live'.jpg"
+    source = "Media/" + filename
     unused = "WhatsApp Images/unused.jpg"
     inputs = {
         f"{STD}/msgstore.db": (_base("15550000001", {1: "Photo A"}, source), T0),
         f"{BIZ}/msgstore.db": (_base("15550000002", {1: "Photo B"}, source), T0),
-        f"{MBIZ}/{FILENAME}": (b"business only", T0),
+        f"{MBIZ}/{filename}": (b"business only", T0),
         f"{MSTD}/{unused}": (b"unused", T0),
     }
     assert _capture(tmp_path, FakeDevice(inputs)) == 0
@@ -49,7 +53,7 @@ def test_account_update_preserves_peer_reference_and_prior_reports(tmp_path):
     assert unused in orphan.values() or any(v.endswith("/" + unused) for v in orphan.values())
     saved = [(initial / f).read_bytes() for f in (MISSING, UNREFERENCED)]
 
-    inputs[f"{MSTD}/{FILENAME}"] = (b"now available to A", T0)
+    inputs[f"{MSTD}/{filename}"] = (b"now available to A", T0)
     assert _capture(tmp_path, FakeDevice(inputs)) == 0
     assert _import(tmp_path, snapshot, "--base", BASE) == 0
     repeat = _latest(tmp_path, PRIMARY_PHONE)
@@ -69,6 +73,7 @@ def test_replay_distinguishes_attachment_identity_and_reads_legacy_receipts(tmp_
     assert _import(tmp_path, snapshot, "--base", BASE, "--account", PRIMARY_PHONE) == 0
     run = _latest(tmp_path, PRIMARY_PHONE)
     (row,) = _rows(run, MISSING)
+    assert row["file_path"] == source
 
     def write_row(fields):
         with (run / MISSING).open("w", encoding="utf-8", newline="") as stream:

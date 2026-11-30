@@ -4,8 +4,10 @@ import csv
 import hashlib
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from tests.archiver.test_offline_forward import PHOTO, _prepared, _row, _run
@@ -52,7 +54,10 @@ def test_mac_source_repairs_conflict_without_attributing_wrong_inventory_file(
         pytest.fail("Unchanged supplemental source was rehashed")
 
     with monkeypatch.context() as repeat:
-        repeat.setattr(offline_forward.hashlib, "file_digest", cannot_hash)
+        # Older Windows Python cannot distinguish ctime from creation time,
+        # so verification must rehash even when the filename/mtime matches.
+        if os.name != "nt" or sys.version_info >= (3, 12):
+            repeat.setattr(offline_forward.hashlib, "file_digest", cannot_hash)
         assert _run(prepared, tmp_path, logger)["copied_bytes"] == 0
 
     old = mac.path.stat()
@@ -60,6 +65,32 @@ def test_mac_source_repairs_conflict_without_attributing_wrong_inventory_file(
     os.utime(mac.path, ns=(old.st_atime_ns, old.st_mtime_ns))
     with pytest.raises(offline_forward.MediaProcessingError, match="confirmed mapping"):
         _run(prepared, tmp_path, logger)
+
+
+def test_mac_verification_preserves_large_unsigned_file_ids(tmp_path, logger, monkeypatch):
+    prepared = _prepared(tmp_path)
+    mac = _source(tmp_path, "packaged", b"correct")
+    monkeypatch.setattr(offline_mac_media, "load_mappings", lambda *args: {(1, "media", 1): mac})
+    actual = offline_forward._mac_stat_signature
+
+    def windows_stat(st):
+        return actual(
+            SimpleNamespace(
+                st_dev=(1 << 64) - 1,
+                st_ino=(1 << 128) - 13,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime_ns=st.st_ctime_ns,
+            )
+        )
+
+    monkeypatch.setattr(offline_forward, "_mac_stat_signature", windows_stat)
+    assert _run(prepared, tmp_path, logger)["copied"] == 1
+    with closing(sqlite3.connect(tmp_path / "account/.wa_media_archiver.db")) as db:
+        device, inode = db.execute("SELECT device,inode FROM offline_mac_verified").fetchone()
+        assert device == f"id:{(1 << 64) - 1:x}"
+        assert inode == f"id:{(1 << 128) - 13:x}"
+    assert _run(prepared, tmp_path, logger)["copied_bytes"] == 0
 
 
 def test_pathless_variants_and_native_only_message_use_independent_slots(

@@ -427,6 +427,39 @@ def test_preview_is_authenticated_once_and_reused_for_publication(setup, monkeyp
     assert len(decrypted) == 2
 
 
+def test_preview_rejects_source_change_before_pinning_account(setup, monkeypatch):
+    root, snap = setup
+
+    def choose(db, collection, base):
+        with (snap / FIRST).open("ab") as source:
+            source.write(b"modified during interactive prompt")
+        return PHONE
+
+    monkeypatch.setattr(imp.offline_account, "ensure_interactive", lambda: None)
+    monkeypatch.setattr(imp.offline_account, "prompt_phone", choose)
+    assert _call(root) == 1
+    assert "base_confirmations" not in imp._read(snap / "manifest.json")
+    assert not (root / "wab" / PHONE).exists()
+
+
+def test_preview_rechecks_bytes_when_descriptor_change_time_is_unavailable(setup, monkeypatch):
+    root, snap = setup
+
+    def replace_same_size(db, collection, base):
+        with (snap / FIRST).open("r+b") as source:
+            source.write(b"altered")
+        return PHONE
+
+    monkeypatch.setattr(imp.selection, "_REHASH_AFTER_PREVIEW", True)
+    # Model an unchanged creation time and a restored last-write timestamp.
+    monkeypatch.setattr(imp.selection, "_same_open_file", lambda before, after: True)
+    monkeypatch.setattr(imp.offline_account, "ensure_interactive", lambda: None)
+    monkeypatch.setattr(imp.offline_account, "prompt_phone", replace_same_size)
+    assert _call(root) == 1
+    assert "base_confirmations" not in imp._read(snap / "manifest.json")
+    assert not (root / "wab" / PHONE).exists()
+
+
 def test_explicit_account_normalization_and_legacy_confirmed_folder(setup, monkeypatch):
     root, snap = setup
     assert _call(root, account="home") == 1

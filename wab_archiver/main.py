@@ -15,6 +15,7 @@ import contextlib
 import csv
 import logging
 import mimetypes
+import ntpath
 import os
 import re
 import shutil
@@ -905,6 +906,11 @@ def process_rows(
         filename = media_name if media_name else (os.path.basename(file_path) if file_path else "")
 
         if offline_media is not None and filename:
+            # Absolute host paths are not document names. Retain the leaf on
+            # either platform rather than flattening a potentially very long
+            # Windows drive/UNC or POSIX path into one destination component.
+            if filename.startswith(("/", "\\")) or ntpath.splitdrive(filename)[0]:
+                filename = ntpath.basename(filename)
             filename = sanitize_filename(filename)
 
         if not filename and thumb_path:

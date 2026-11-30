@@ -48,6 +48,8 @@ For unattended operation, pass `--base PATH` once per selected backup. Associate
 
 Find the aggregate result at `sources/<device>/logs/<capture>/update-summary.json`. It includes the discovered and saved databases, transfer counts, timings and a separate outcome with receipts and CSV locations for each processed account. Check the report coverage when using a cross-account unreferenced count. An interrupted capture prevents automatic import. A failed account returns a nonzero overall result while other selected accounts can complete. Retry a failed selection with the offline import command against that saved snapshot.
 
+On Windows, stop the Viewer before updating, moving, or replacing an archive. If an Android source filename cannot be represented on the destination filesystem (for example a Windows reserved name), capture records that path and returns an incomplete result. Keep the original source available and use a filesystem that can store the name. A raw source filename is never silently rewritten.
+
 An otherwise successful capture or import with conflicting incoming content returns zero and records `complete-with-conflicts`. Existing files survive, omitted attachments remain visible in the reports, and later imports can proceed. Confirmed local corruption, failed transfers and publication errors still fail. Replay reproduces recorded omissions using the original receipt and missing-attachment CSV. Keep both CSVs and all saved source inputs.
 
 For a previously **published incomplete** import, repeat its exact offline selection on a disposable copy before advancing:

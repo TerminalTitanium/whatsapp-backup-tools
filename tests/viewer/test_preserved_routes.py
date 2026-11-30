@@ -4,16 +4,19 @@ import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
 
+import pytest
 from wab_viewer.preserved_routes import refresh_retained_routes, use_retained_routes
 
 
 def test_legacy_retained_contacts_require_individual_native_evidence(tmp_path):
+    tmp_path = tmp_path / "archive #1%25"
+    tmp_path.mkdir()
     source = tmp_path / "preserved_messages.db"
     cache_path = tmp_path / "viewer.db"
     with (
         closing(sqlite3.connect(cache_path)) as cache,
         closing(sqlite3.connect(":memory:")) as live,
-        closing(sqlite3.connect(source)) as db,
+        closing(sqlite3.connect(source.as_uri(), uri=True)) as db,
     ):
         cache.execute("CREATE TABLE sync_meta(key TEXT PRIMARY KEY,value TEXT)")
         live.execute("CREATE TEMP TABLE _managed_contacts(native_jid,chat_key)")
@@ -36,6 +39,8 @@ def test_legacy_retained_contacts_require_individual_native_evidence(tmp_path):
         assert refresh_retained_routes(ctx)
         assert not refresh_retained_routes(ctx)
         use_retained_routes(db, cache_path)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            db.execute("DELETE FROM navigation.retained_chat_routes")
         assert db.execute(
             "SELECT chat_id,chat_jid,rowid FROM preserved_messages ORDER BY rowid"
         ).fetchall() == [

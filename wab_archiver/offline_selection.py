@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -16,6 +17,8 @@ from wab_archiver.adb_extractor import DATABASE_ROOTS
 from wab_archiver.offline_database import prepare_database
 
 _DATABASE_ROOTS = dict(DATABASE_ROOTS)
+# Older Windows descriptor stats expose creation time in place of change time.
+_REHASH_AFTER_PREVIEW = sys.platform == "win32" and sys.version_info < (3, 12)
 
 
 @dataclass(frozen=True)
@@ -207,17 +210,34 @@ def _account_name(account: str | None, confirmations: dict, root: Path) -> None:
         raise ValueError("Account folder conflicts with an existing file")
 
 
+def _same_open_file(before: os.stat_result, after: os.stat_result) -> bool:
+    """Compare two descriptor stats, not a path stat with a descriptor stat.
+
+    On Windows CPython 3.12, path st_ctime is creation time while descriptor
+    st_ctime is the metadata change time. Comparing those APIs rejects valid files.
+    """
+    return os.path.samestat(before, after) and (
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+
+
 def _checked_copy(source: Path, destination: Path, base: SavedBase) -> os.stat_result:
     if not source.is_file():
         raise ValueError("Selected saved database file is missing")
     digest = hashlib.sha256()
     with source.open("rb") as reader, destination.open("xb") as writer:
+        before = os.fstat(reader.fileno())
         for chunk in iter(lambda: reader.read(1024 * 1024), b""):
             writer.write(chunk)
             digest.update(chunk)
         if writer.tell() != base.size or digest.hexdigest() != base.sha256:
             raise ValueError("Selected database differs from its recorded size or SHA-256")
-        return os.fstat(reader.fileno())
+        after = os.fstat(reader.fileno())
+        if not _same_open_file(before, after):
+            raise ValueError("Selected database changed during copying")
+        return after
 
 
 def _record_confirmation(
@@ -284,7 +304,13 @@ def _publication_lock(directory: Path) -> Iterator[None]:
         with _safe_child(directory, ".base-confirmations.lock").open("a+b") as stream:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            yield
+            try:
+                yield
+            finally:
+                # Retain this stable lock object: removing it can allow two
+                # processes to lock distinct objects named by the same path.
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         import fcntl
 
@@ -492,15 +518,14 @@ def prepare_base(
         if _opened:
             # Human input can take time. Recheck the captured file and its identity before
             # reusing the exact database whose preview the operator saw.
-            current = _safe_child(directory, selected.local_path).stat()
-            before = opened.source_stat
-            if (
-                opened.base != selected
-                or not os.path.samestat(before, current)
-                or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-                != (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
-            ):
-                raise ValueError("The selected source changed during preview; retry the import")
+            with _safe_child(directory, selected.local_path).open("rb") as reader:
+                matches = opened.base == selected and _same_open_file(
+                    opened.source_stat, os.fstat(reader.fileno())
+                )
+                if matches and _REHASH_AFTER_PREVIEW:
+                    matches = hashlib.file_digest(reader, "sha256").hexdigest() == selected.sha256
+                if not matches:
+                    raise ValueError("The selected source changed during preview; retry the import")
         database, key = opened.database, opened.key
         work = database.parent
         keys = {base: key} if key is not None else {}

@@ -558,9 +558,8 @@ def detect_schema_capabilities(
     has_ext_thread_id_deleted = False
     if source_type == "android" and wa_db_path is not None:
         try:
-            tmp_chk = sqlite3.connect(wa_db_path)
-            has_android_hd = _check_android_hd_association(tmp_chk)
-            tmp_chk.close()
+            with contextlib.closing(sqlite3.connect(wa_db_path)) as tmp_chk:
+                has_android_hd = _check_android_hd_association(tmp_chk)
         except sqlite3.OperationalError:
             has_android_hd = False
     if source_type == "ios" and wa_db_path is not None:
@@ -570,8 +569,8 @@ def detect_schema_capabilities(
         has_ios_hd = _check_ios_hd_association(wa_db_path, ext_db_init)
         if ext_db_init and ext_db_init.is_file():
             try:
-                with sqlite3.connect(
-                    f"file:{ext_db_init.resolve().as_posix()}?mode=ro", uri=True
+                with contextlib.closing(
+                    sqlite3.connect(ext_db_init.resolve().as_uri() + "?mode=ro", uri=True)
                 ) as _ec:
                     has_tm = _ec.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_messages'"

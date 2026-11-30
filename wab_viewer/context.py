@@ -229,6 +229,8 @@ class ViewerContext:
         self.cache_conn = cache_conn
         self.archive_conn = archive_conn
         self.wa_local = threading.local()
+        self._workers: list[threading.Thread] = []
+        self._workers_lock = threading.Lock()
         # The threaded development server creates a new worker for each HTTP
         # request. Reuse managed Android connections and their costly temporary
         # identity tables, but never share an active connection between requests.
@@ -796,35 +798,60 @@ class ViewerContext:
         conn = getattr(self.wa_local, "pres_conn", None)
         if conn is None:
             conn = sqlite3.connect(
-                f"file:{self.preserved_db_path.resolve().as_posix()}?mode=ro",
+                self.preserved_db_path.resolve().as_uri() + "?mode=ro",
                 uri=True,
                 check_same_thread=False,
             )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA cache_size = -32000")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA mmap_size = 268435456")
-            if self.caps.managed_android:
-                use_retained_routes(conn, get_cache_db_path(self.output_root))
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA cache_size = -32000")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA mmap_size = 268435456")
+                if self.caps.managed_android:
+                    use_retained_routes(conn, get_cache_db_path(self.output_root))
+            except BaseException:
+                conn.close()
+                raise
             self.wa_local.pres_conn = conn
         return conn
 
     def close_wa_conn(self, exc: BaseException | None) -> None:
-        """Commit thread-local SQLite connections on Flask appcontext teardown."""
-        if self.source_type is not None:
-            conn = getattr(self.wa_local, "conn", None)
+        """Release this thread's connections when its Flask application context ends."""
+        for name in ("conn", "pres_conn"):
+            conn = getattr(self.wa_local, name, None)
             if conn is not None:
+                setattr(self.wa_local, name, None)
                 try:
                     conn.commit()
                 except sqlite3.Error:
                     pass
-        pres_conn = getattr(self.wa_local, "pres_conn", None)
-        if pres_conn is not None:
+                finally:
+                    conn.close()
+
+    def start_worker(self, target, *args) -> None:
+        """Track database workers so an embedded Viewer can finish before moving its archive."""
+        worker = threading.Thread(target=target, args=args, daemon=True)
+        with self._workers_lock:
+            self._workers = [thread for thread in self._workers if thread.is_alive()]
+            worker.start()
+            self._workers.append(worker)
+
+    def close(self) -> None:
+        """Release the archive after the application owner has stopped serving requests."""
+        with self._workers_lock:
+            workers, self._workers = self._workers, []
+        for worker in workers:
+            worker.join()
+        self.close_wa_conn(None)
+        while True:
             try:
-                pres_conn.commit()
-            except sqlite3.Error:
-                pass
+                _, conn = self._managed_wa_idle.get_nowait()
+            except Empty:
+                break
+            conn.close()
+        self.cache_conn.close()
+        self.archive_conn.close()
 
     def get_cache(self) -> sqlite3.Connection:
         """Return shared FTS/preference cache DB connection."""

@@ -40,7 +40,7 @@ import sys
 import time
 import unicodedata
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import adb_extractor as adb
 from . import contact_store
@@ -104,6 +104,20 @@ def _unique_path(base: str, taken: set[str]) -> str:
 
 def _is_safe_relative(rel: str) -> bool:
     return not any(part in ("", ".", "..") for part in rel.split("/"))
+
+
+def _capture_path_problem(rel: str, *, windows: bool = os.name == "nt") -> str | None:
+    """Reject names the destination cannot represent rather than silently renaming."""
+    if not _is_safe_relative(rel):
+        return "unsafe relative path"
+    if windows and any(
+        part.endswith((" ", "."))
+        or PureWindowsPath(part).is_reserved()
+        or any(c in '<>:"\\|?*' or ord(c) < 32 for c in part)
+        for part in rel.split("/")
+    ):
+        return "source name cannot be represented on Windows"
+    return None
 
 
 def _human_size(n: int) -> str:
@@ -398,8 +412,9 @@ def _assign_local_paths(records: list[dict]) -> None:
     """Give each file a distinct snapshot path, suffixing names that collide on macOS."""
     taken = set()
     for rec in records:
-        if not _is_safe_relative(rec["relative_path"]):
-            rec["status"], rec["reason"] = "failed", "unsafe relative path"
+        problem = _capture_path_problem(rec["relative_path"])
+        if problem:
+            rec["status"], rec["reason"] = "failed", problem
             continue
         base = posixpath.join("databases", rec["root"], rec["relative_path"])
         rec["local_path"] = _unique_path(base, taken)
@@ -746,8 +761,9 @@ class _MediaCapture:
     # --- per-file decisions ----------------------------------------------
 
     def _entry(self, root_id, remote_dir, remote, rel, size, mtime) -> None:
-        if not _is_safe_relative(rel):
-            raise RuntimeError("unsafe relative path")
+        problem = _capture_path_problem(rel)
+        if problem:
+            raise RuntimeError(problem)
         row = self.rows.get((root_id, rel))
         if row is None:
             self._new_file(root_id, remote_dir, remote, rel, size, mtime)

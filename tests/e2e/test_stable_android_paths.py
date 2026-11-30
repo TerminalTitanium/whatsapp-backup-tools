@@ -11,7 +11,7 @@ from tests.archiver.test_capture_media import MBIZ, MSTD, T0
 from tests.conftest import make_android_db
 from tests.e2e.test_offline_account_import import PRIMARY_PHONE, _import
 from tests.e2e.test_offline_increment_replay import _replay
-from wab_viewer.main import create_app
+from tests.e2e.viewer_client import archive_client
 
 RELATIVE = "WhatsApp Documents/shared.jpg"
 FIRST = b"original photo in the group"
@@ -83,7 +83,7 @@ def _import_group(root, device, chat_id, subject, sender_name, messages, *option
 
 
 def _open_photos(target, subject, expected, sender=None):
-    with create_app(target).test_client() as client:
+    with archive_client(target) as client:
         groups = [c for c in client.get("/api/chats").get_json() if c["type"] == "group"]
         group = next(c for c in groups if c["display_name"] == subject)
         params = {"chat_id": group["id"], "chat_type": "group"}
@@ -212,7 +212,7 @@ def test_primary_and_extended_attachments_survive_viewer_cache_and_preservation(
         == 0
     )
     target = root / "wab" / PRIMARY_PHONE
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         params = {"chat_id": "10", "chat_type": "group"}
         for _ in range(2):
             messages = viewer.get("/api/messages", query_string=params).get_json()
@@ -232,7 +232,7 @@ def test_primary_and_extended_attachments_survive_viewer_cache_and_preservation(
         [(21, "later", first_time + 100, "later.jpg", FIRST)],
         "--confirm-next",
     )
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         messages = viewer.get("/api/messages", query_string=params).get_json()
         (old,) = [m for m in messages if m["stanza_id"] == "album"]
         assert {item["archive_path"] for item in old["attachments"]} == paths

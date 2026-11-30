@@ -7,6 +7,7 @@ import plistlib
 import shutil
 import sqlite3
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -74,6 +75,30 @@ def _mapping(path, rows):
         writer.writerow(["jid", "file", "observed_at"])
         writer.writerows(rows)
     return path
+
+
+def test_path_creation_time_may_differ_from_descriptor_change_time(tmp_path, monkeypatch):
+    image = tmp_path / "image.jpg"
+    data = _picture(image)
+    lstat = type(image).lstat
+
+    def path_stat(path):
+        st = lstat(path)
+        if path != image:
+            return st
+        # Emulate CPython 3.12 on Windows: the same file's lstat ctime
+        # exposes creation time, unlike the file descriptor's change time.
+        return SimpleNamespace(
+            st_mode=st.st_mode,
+            st_dev=st.st_dev,
+            st_ino=st.st_ino,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+            st_ctime_ns=st.st_ctime_ns - 1_000_000_000,
+        )
+
+    monkeypatch.setattr(type(image), "lstat", path_stat)
+    assert avatars._image(image) == (data, "jpg")
 
 
 def test_verified_mac_owner_exact_database_mapping_and_relocation(tmp_path):

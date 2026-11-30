@@ -17,9 +17,9 @@ from tests.e2e.test_increment_multi_cycle import (
     _package_increment_zip,
 )
 from tests.e2e.test_offline_account_import import PRIMARY_PHONE, _archived_media, _import
+from tests.e2e.viewer_client import archive_client
 from tests.fixtures.protobuf_factory import build_history_sync_frame, build_text_wmi
 from wab_archiver.main import main
-from wab_viewer.main import create_app
 
 
 def _package(path, number):
@@ -71,7 +71,7 @@ def _check_archive(target, photo):
         assert saved.execute(
             "SELECT stanza_id,text_body,archive_path FROM preserved_messages"
         ).fetchall() == [("BASE_001", "Alice message 1", archived.relative_to(target).as_posix())]
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         chats = viewer.get("/api/chats").get_json()
         assert any(chat["id"] == "5550101" for chat in chats)
         shown = viewer.get("/api/messages?chat_id=5550101&chat_type=contact&limit=100").get_json()
@@ -109,7 +109,7 @@ def test_viewer_preserves_native_rows_on_import_and_replay(tmp_path):
     assert _replay(root, rebuilt) == 0
 
     for archive in (imported, rebuilt):
-        with create_app(archive).test_client() as viewer:
+        with archive_client(archive) as viewer:
             assert viewer.get("/api/chats").status_code == 200
         with closing(sqlite3.connect(archive / "Whatsapp Databases/msgstore.db")) as db:
             assert db.execute(

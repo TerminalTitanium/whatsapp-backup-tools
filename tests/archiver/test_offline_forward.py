@@ -150,17 +150,20 @@ def test_failed_copy_leaves_no_partial_output_and_retry_succeeds(tmp_path, logge
     assert _run(prepared, tmp_path, logger)["copied"] == 1
 
 
-def test_untrusted_document_name_confined_to_archive(tmp_path, logger):
+@pytest.mark.parametrize("source_name", ["host", r"C:\Users\synthetic\must-stay-absent.pdf"])
+def test_untrusted_document_name_confined_to_archive(tmp_path, logger, source_name):
     path = "Media/WhatsApp Documents/file.pdf"
     prepared = _prepared(tmp_path, path)
     _row(tmp_path, "whatsapp", b"doc", original=path)
     outside = tmp_path / "must-stay-absent.pdf"
     with closing(sqlite3.connect(prepared.database)) as conn:
-        conn.execute("UPDATE message_media SET media_name=?", (str(outside),))
+        name = str(outside) if source_name == "host" else source_name
+        conn.execute("UPDATE message_media SET media_name=?", (name,))
         conn.commit()
     result = _run(prepared, tmp_path, logger)
     assert result["copied"] == 1
     assert not outside.exists()
+    assert next((tmp_path / "account/Contacts").rglob("*.pdf")).name == outside.name
 
 
 def test_matching_multiple_transfer_roots_cache_content_comparison(tmp_path, logger, monkeypatch):

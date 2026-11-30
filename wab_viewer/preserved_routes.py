@@ -106,7 +106,11 @@ def refresh_retained_routes(ctx, *, force=False):
 
 
 def use_retained_routes(conn, cache_path):
-    """Route existing readers, including rowid lookups, through the indexed typed keys."""
+    """Attach the navigation cache read-only to a URI-enabled preserved reader.
+
+    The main connection must use sqlite3.connect(..., uri=True) so SQLite
+    interprets the attached filename as a URI on every platform.
+    """
     conn.execute(
         "ATTACH DATABASE ? AS navigation", (Path(cache_path).resolve().as_uri() + "?mode=ro",)
     )

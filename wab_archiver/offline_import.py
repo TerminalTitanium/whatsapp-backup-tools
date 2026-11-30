@@ -373,6 +373,11 @@ def _import_locked(
     state = None
     repairing = False
     if target.exists():
+        # On Windows the persistent lock sentinel belongs only in a managed
+        # archive. Reject a foreign directory before any mutation, then repeat
+        # the complete validation under the lock.
+        if not selection._safe_child(target, _STATE).is_file():
+            raise ValueError(f"Existing archive has no managed import state: {target}")
         target_lock.enter_context(selection._publication_lock(target))
         state = _load_state(target, device, record["account"])
     if predecessor is not None:

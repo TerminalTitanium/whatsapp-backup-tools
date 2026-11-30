@@ -90,16 +90,21 @@ def _image(path: Path) -> tuple[bytes, str]:
     if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= _MAX_IMAGE_SIZE:
         raise ValueError("Expected a regular, nonempty avatar file no larger than 20 MiB")
     with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        # Path and descriptor ctime have different semantics on Windows.
+        # Compare identity/size at open and use descriptor-only stats for changes.
+        if not os.path.samestat(before, opened) or opened.st_size != before.st_size:
+            raise ValueError("Avatar source changed while opening")
         data = stream.read(_MAX_IMAGE_SIZE + 1)
         after = os.fstat(stream.fileno())
-    if len(data) != before.st_size or (
-        before.st_dev,
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-        raise ValueError("Avatar source changed while reading")
+        current = path.lstat()
+        if (
+            len(data) != opened.st_size
+            or not selection._same_open_file(opened, after)
+            or not stat.S_ISREG(current.st_mode)
+            or not os.path.samestat(current, after)
+        ):
+            raise ValueError("Avatar source changed while reading")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)

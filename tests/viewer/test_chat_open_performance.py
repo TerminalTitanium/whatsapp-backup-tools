@@ -31,6 +31,34 @@ def _managed_app(root):
     return create_app(root)
 
 
+def test_closed_viewer_releases_all_connections_before_archive_move(tmp_path):
+    root = tmp_path / "archive"
+    app = _managed_app(root)
+    ctx = app.extensions["viewer"]
+    with app.test_request_context():
+        pooled = ctx.get_wa()
+    local = ctx.get_wa()
+    started = threading.Event()
+    done = threading.Event()
+
+    def read_archive():
+        with closing(sqlite3.connect(ctx.archive_db_path)) as db:
+            started.set()
+            db.execute("SELECT count(*) FROM contacts").fetchone()
+        done.set()
+
+    ctx.start_worker(read_archive)
+    assert started.wait(5)
+    ctx.close()
+    assert done.is_set()
+    for conn in (pooled, local, ctx.cache_conn, ctx.archive_conn):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+    moved = root.rename(tmp_path / "moved")
+    with closing(sqlite3.connect((moved / "msgstore.db").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM message").fetchone()[0] == 1
+
+
 def test_managed_connections_are_reused_across_workers_and_revision_safe(tmp_path, monkeypatch):
     app = _managed_app(tmp_path)
     ctx = app.extensions["viewer"]
@@ -196,10 +224,15 @@ def test_lazy_fts_reuses_exact_physical_chat_filter(tmp_path, monkeypatch):
     monkeypatch.setattr(fts, "_ensure_jid_map_resolved", no_duplicate_resolution)
     observed = []
 
-    def index_synchronously(chat_id, chat_type, cache, source, path, *args, android_chat_filter):
+    def index_synchronously(ctx, chat_id, chat_type, android_chat_filter):
         observed.append(android_chat_filter)
         fts._build_fts_chat(
-            cache, source, path, chat_id, chat_type, android_chat_filter=android_chat_filter
+            ctx.get_cache(),
+            ctx.source_type,
+            ctx.wa_db_path,
+            chat_id,
+            chat_type,
+            android_chat_filter=android_chat_filter,
         )
 
     monkeypatch.setattr(messages, "_maybe_start_indexing", index_synchronously)

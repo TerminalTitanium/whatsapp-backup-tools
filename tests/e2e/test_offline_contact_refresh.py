@@ -12,8 +12,8 @@ from tests.archiver.test_capture_media import MSTD, T0
 from tests.e2e.test_offline_account_import import PRIMARY_PHONE, _archived_media, _import
 from tests.e2e.test_offline_increment_replay import _replay
 from tests.e2e.test_stable_android_paths import FIRST, RELATIVE, _database
+from tests.e2e.viewer_client import archive_client
 from wab_archiver.main import main
-from wab_viewer.main import create_app
 
 CONTACT = "10000000001"
 UNNAMED = "12025550133"
@@ -85,7 +85,7 @@ def _refresh(root):
 
 
 def _check_viewer(target, name, *, index=False):
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         chats = viewer.get("/api/chats").get_json()
         direct = {str(c["id"]): c for c in chats if c["type"] == "contact"}
         assert direct[CONTACT]["display_name"] == name
@@ -204,7 +204,7 @@ def test_contact_refresh_updates_warm_chat_group_and_search_without_media(tmp_pa
     device.contacts = _export("Later Name")
     assert _capture(root, device) == 0
     _refresh(root)
-    with create_app(target).test_client() as viewer:
+    with archive_client(target) as viewer:
         group = next(c for c in viewer.get("/api/chats").get_json() if c["type"] == "group")
         query = {"chat_id": group["id"], "chat_type": "group"}
         messages = viewer.get("/api/messages", query_string=query).get_json()
@@ -270,7 +270,7 @@ def test_retained_contact_with_shared_phone_and_lid_digits_stays_separate(tmp_pa
 
 
 def _assert_separate_threads(archive):
-    with create_app(archive).test_client() as client:
+    with archive_client(archive) as client:
         peers = {c["id"]: c for c in client.get("/api/chats").get_json() if c["type"] == "contact"}
         assert peers[CONTACT]["display_name"] == "Known Name"
         assert peers[CONTACT + "@lid"]["display_name"] == "Unknown Contact"

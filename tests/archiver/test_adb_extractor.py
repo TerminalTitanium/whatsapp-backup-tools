@@ -7,6 +7,7 @@ import os
 import shlex
 import sqlite3
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -348,6 +349,14 @@ class TestPullContacts:
             with pytest.raises(RuntimeError):
                 adb.pull_contacts(str(tmp_path), logger=logger, strict=True)
         assert not (tmp_path / "wa_contacts").exists()
+
+    @pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+    def test_contacts_snapshot_uses_canonical_lf(self, logger, tmp_path, ending):
+        row = b"Row: 0 display_name=Test, data1=10000000001@s.whatsapp.net"
+        mock_result = MagicMock(stdout=row + ending)
+        with patch("wab_archiver.adb_extractor.subprocess.run", return_value=mock_result):
+            dest = adb.pull_contacts(str(tmp_path), logger=logger, strict=True)
+        assert Path(dest).read_bytes() == row + b"\n"
 
     def test_strict_accepts_rows(self, logger, tmp_path):
         raw = "Row: 0 display_name=Test, data1=10000000001@s.whatsapp.net\n"

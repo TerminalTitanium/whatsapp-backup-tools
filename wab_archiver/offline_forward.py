@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 from collections import defaultdict
 from contextlib import closing, nullcontext
 from dataclasses import asdict
@@ -30,6 +31,16 @@ from wab_archiver.media_inventory import INVENTORY_NAME
 from wab_archiver.offline_chat_paths import ChatPaths
 from wab_archiver.offline_publication import MediaPublication
 from wab_archiver.offline_selection import PreparedBase, _safe_child, selection_digests
+
+
+def _mac_stat_signature(st):
+    # SQLite INTEGER is signed 64-bit; Windows file IDs can be 128-bit.
+    # The prefix prevents SQLite's INTEGER affinity from rounding large IDs
+    # to a floating-point value, while preserving existing small integer entries.
+    def file_id(value):
+        return value if -(1 << 63) <= value < (1 << 63) else f"id:{value:x}"
+
+    return (file_id(st.st_dev), file_id(st.st_ino), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def check_account_match(prepared, target: Path, logger=None) -> None:
@@ -522,27 +533,35 @@ class _InventoryMedia:
             return str(self.device_dir / match[0])
         mac = self.mac_files.get(item)
         if mac is not None:
-            st = mac.path.stat()
-            signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             self.index.execute("""CREATE TABLE IF NOT EXISTS offline_mac_verified (
                 source_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, device INTEGER NOT NULL,
                 inode INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
                 ctime INTEGER NOT NULL
             )""")
-            if st.st_size != mac.size:
-                raise ValueError("Saved Mac media differs from its confirmed size")
-            verified = self.index.execute(
-                "SELECT sha256,device,inode,size,mtime,ctime FROM offline_mac_verified WHERE source_id=?",
-                (mac.source_id,),
-            ).fetchone()
-            if verified != (mac.sha256, *signature):
-                with mac.path.open("rb") as stream:
+            with mac.path.open("rb") as stream:
+                # CPython 3.12 exposes change time via fstat on Windows; older
+                # Windows Python exposes creation time, so it cannot safely cache
+                # a digest against mtime-restoring edits.
+                st = os.fstat(stream.fileno())
+                signature = _mac_stat_signature(st)
+                if st.st_size != mac.size:
+                    raise ValueError("Saved Mac media differs from its confirmed size")
+                verified = self.index.execute(
+                    "SELECT sha256,device,inode,size,mtime,ctime FROM offline_mac_verified WHERE source_id=?",
+                    (mac.source_id,),
+                ).fetchone()
+                if (os.name == "nt" and sys.version_info < (3, 12)) or verified != (
+                    mac.sha256,
+                    *signature,
+                ):
                     if hashlib.file_digest(stream, "sha256").hexdigest() != mac.sha256:
                         raise ValueError("Saved Mac media differs from its confirmed mapping")
-                self.index.execute(
-                    "INSERT OR REPLACE INTO offline_mac_verified VALUES (?,?,?,?,?,?,?)",
-                    (mac.source_id, mac.sha256, *signature),
-                )
+                    if _mac_stat_signature(os.fstat(stream.fileno())) != signature:
+                        raise ValueError("Saved Mac media changed while reading")
+                    self.index.execute(
+                        "INSERT OR REPLACE INTO offline_mac_verified VALUES (?,?,?,?,?,?,?)",
+                        (mac.source_id, mac.sha256, *signature),
+                    )
             self.mac_sources[item] = (mac.source_id, st.st_size, st.st_mtime_ns, mac.sha256)
             return str(mac.path)
         key = self._source_key(item)

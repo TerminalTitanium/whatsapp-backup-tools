@@ -439,7 +439,7 @@ def pull_contacts(output_dir: str, logger=None, strict: bool = False) -> str:
     ]
     # If no lines matched known mimetypes, write all lines as fallback
     output_lines = relevant_lines if relevant_lines else lines
-    with open(dest, "w", encoding="utf-8") as f:
+    with open(dest, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(output_lines) + "\n")
     return dest
 

@@ -166,7 +166,7 @@ def test_two_accounts_open_in_viewer_and_repeat_keeps_attachment(tmp_path, monke
         assert copy.read_bytes() == inputs[f"{media_root}/{IMG}"][0]
         app = create_app(target)
         assert app.config["SCHEMA_ALERT"] is None
-        with app.test_client() as viewer:
+        with closing(app.extensions["viewer"]), app.test_client() as viewer:
             chats = viewer.get("/api/chats").get_json()
             assert [chat["id"] for chat in chats] == [chat_number]
             response = viewer.get("/media/" + copy.relative_to(target).as_posix())
