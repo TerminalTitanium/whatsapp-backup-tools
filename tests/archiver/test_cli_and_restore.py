@@ -806,6 +806,83 @@ class TestInjectDefaultArchiveCommand:
             wa._inject_default_archive_command()
             assert sys.argv[1] == "archive"
 
+    def test_capture_command_not_injected(self):
+        with patch("sys.argv", ["prog", "capture", "--root", "/r", "--device", "d"]):
+            wa._inject_default_archive_command()
+            assert sys.argv[1] == "capture"
+
+
+class TestCaptureCli:
+    def test_parses_capture_arguments(self, tmp_path):
+        argv = ["wa", "capture", "--root", str(tmp_path), "--device", "phone-a"]
+        with patch("sys.argv", argv):
+            args = wa.parse_args()
+        assert (args.command, args.root, args.device, args.debug, args.verify_media) == (
+            "capture",
+            str(tmp_path),
+            "phone-a",
+            False,
+            False,
+        )
+
+    def test_parses_verify_media(self, tmp_path):
+        argv = ["wa", "capture", "--root", str(tmp_path), "--device", "d", "--verify-media"]
+        with patch("sys.argv", argv):
+            assert wa.parse_args().verify_media is True
+
+    @pytest.mark.parametrize(
+        "extra", [["--root", "/r"], ["--device", "d"]], ids=["no-device", "no-root"]
+    )
+    def test_requires_root_and_device(self, extra):
+        with patch("sys.argv", ["wa", "capture", *extra]):
+            with pytest.raises(SystemExit):
+                wa.parse_args()
+
+    def test_does_not_prompt_for_config(self, tmp_path):
+        (tmp_path / "config.toml").write_text('output = "/from/config"\n', encoding="utf-8")
+        argv = ["wa", "capture", "--root", str(tmp_path), "--device", "phone-a"]
+        with (
+            patch("sys.argv", argv),
+            patch("os.getcwd", return_value=str(tmp_path)),
+            patch("builtins.input", side_effect=AssertionError("unexpected prompt")),
+        ):
+            args = wa.parse_args()
+        assert args.command == "capture"
+        assert not hasattr(args, "output")
+
+    def test_listed_in_help(self):
+        res = subprocess.run(
+            [sys.executable, "-m", "wab_archiver", "--help"],
+            capture_output=True,
+            text=True,
+            cwd=_ROOT,
+        )
+        assert res.returncode == 0
+        assert "capture" in res.stdout
+
+    @pytest.mark.parametrize(("status", "verify"), [(0, False), (1, True)])
+    def test_main_dispatches_capture_independently(self, tmp_path, status, verify):
+        args = argparse.Namespace(
+            command="capture", root=str(tmp_path), device="d", debug=True, verify_media=verify
+        )
+        with (
+            patch("wab_archiver.main.parse_args", return_value=args),
+            patch("wab_archiver.capture.run_capture", return_value=status) as mock_capture,
+            patch("wab_archiver.main.setup_logging") as mock_setup,
+            patch("wab_archiver.main.run_forward_mode") as mock_fwd,
+            patch("wab_archiver.main.run_restore_mode") as mock_rst,
+        ):
+            with pytest.raises(SystemExit) as exc:
+                wa.main()
+        assert exc.value.code == status
+        mock_capture.assert_called_once()
+        assert mock_capture.call_args[0] == (str(tmp_path), "d", True)
+        assert mock_capture.call_args.kwargs["verify_media"] is verify
+        mock_setup.assert_not_called()
+        mock_fwd.assert_not_called()
+        mock_rst.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+
 
 class TestWarnNetworkPaths:
     def test_unc_output_warns(self):

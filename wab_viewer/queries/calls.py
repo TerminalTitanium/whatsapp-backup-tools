@@ -9,6 +9,8 @@ import sqlite3
 from pathlib import Path
 
 from ..db_cache import _ensure_jid_map_resolved, _find_ios_call_history_db
+from ..managed_contacts import contact_value, has_managed_contacts
+from ..preserved import _retained_contact_labels
 from .sql_builder import _resolve_android_chat_row_ids
 
 
@@ -84,6 +86,12 @@ def _resolve_android_caller_info(
     row_dict: dict, contacts_map: dict[str, str]
 ) -> tuple[str, str, str]:
     """Resolve (raw_num, caller_phone, caller_name) for an Android call row."""
+    if "managed_name" in row_dict:
+        name = row_dict["managed_name"] or "Unknown Contact"
+        if row_dict["is_group_call"] and row_dict["chat_subject"]:
+            name = row_dict["chat_subject"]
+        phone = row_dict["managed_phone"]
+        return row_dict["managed_key"] or "", "+" + phone if phone else "", name
     raw_num = row_dict.get("caller_number") or ""
     caller_phone = f"+{raw_num}" if (raw_num and raw_num.isdigit()) else raw_num
     if bool(row_dict.get("is_group_call") == 1) and row_dict.get("chat_subject"):
@@ -257,8 +265,23 @@ def _query_android_calls(
 
     limit_sql = f"LIMIT {int(fetch_limit)}" if fetch_limit is not None else ""
 
+    managed = has_jid_row and has_managed_contacts(conn)
+    managed_fields = ""
+    if managed:
+        avatar_row = (
+            f"CASE WHEN {is_group_expr}=1 THEN cl.group_jid_row_id ELSE cl.jid_row_id END"
+            if has_group
+            else "cl.jid_row_id"
+        )
+        managed_fields = (
+            f"{contact_value('cl.jid_row_id')} AS managed_name, "
+            f"{contact_value('cl.jid_row_id', 'phone')} AS managed_phone, "
+            f"{contact_value('cl.jid_row_id', 'chat_key')} AS managed_key,"
+            f"{contact_value(avatar_row, 'native_jid')} AS avatar_jid,"
+        )
     sql = f"""
         SELECT
+            {managed_fields}
             cl._id AS call_log_id,
             COALESCE(NULLIF(cl.call_id, ''), 'call_' || cl._id) AS id,
             {from_me_expr} AS from_me,
@@ -329,6 +352,7 @@ def _query_android_calls(
                 "id": str(row_dict["id"]),
                 "caller_name": caller_name,
                 "caller_phone": caller_phone,
+                **({"avatar_jid": row_dict.get("avatar_jid")} if managed else {}),
                 "chat_id": chat_id_val,
                 "call_type": call_type,
                 "is_missed": bool(call_type == "missed"),
@@ -723,6 +747,7 @@ def _query_preserved_calls(
     pres_conn: sqlite3.Connection | None,
     filter_type: str,
     fetch_limit: int | None,
+    live_conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
     """Query preserved calls from preserved_messages.db."""
     if pres_conn is None:
@@ -779,6 +804,8 @@ def _query_preserved_calls(
     except sqlite3.OperationalError:
         return []
 
+    managed = live_conn is not None and has_managed_contacts(live_conn)
+    labels = _retained_contact_labels(live_conn, (r["caller_jid"] for r in rows)) if managed else {}
     results = []
     for r in rows:
         row_dict = dict(r)
@@ -807,11 +834,21 @@ def _query_preserved_calls(
         is_group_call = bool(
             row_dict.get("is_group_call") == 1 or ("@g.us" in (row_dict.get("chat_jid") or ""))
         )
+        if managed:
+            label, phone = labels.get(c_jid, ("Unknown Contact", ""))
+            caller_phone = "+" + phone if phone else ""
+            if not is_group_call:
+                caller_name = label
         results.append(
             {
                 "id": str(row_dict["call_id"]),
                 "caller_name": caller_name,
                 "caller_phone": caller_phone,
+                **(
+                    {"avatar_jid": row_dict.get("chat_jid") if is_group_call else c_jid}
+                    if managed
+                    else {}
+                ),
                 "chat_id": chat_id_val,
                 "call_type": call_type,
                 "is_missed": bool(call_type == "missed"),
@@ -1052,42 +1089,6 @@ def _resolve_preserved_call_jids(
     return sorted(candidates)
 
 
-_CALL_LOG_JIDS_CACHE: dict[int, tuple[set[int], set[int]]] = {}
-
-
-def _get_call_log_present_jids(conn: sqlite3.Connection) -> tuple[set[int], set[int]]:
-    """Return cached (contact_jids, group_jids) present in call_log for fast pre-filtering."""
-    conn_key = id(conn)
-    cached = _CALL_LOG_JIDS_CACHE.get(conn_key)
-    if cached is not None:
-        return cached
-    try:
-        cl_cols = {r[1] for r in conn.execute("PRAGMA table_info(call_log)").fetchall()}
-        if "jid_row_id" not in cl_cols:
-            res: tuple[set[int], set[int]] = (set(), set())
-            _CALL_LOG_JIDS_CACHE[conn_key] = res
-            return res
-        contact_jids = {
-            int(r[0])
-            for r in conn.execute(
-                "SELECT DISTINCT jid_row_id FROM call_log WHERE jid_row_id IS NOT NULL"
-            ).fetchall()
-        }
-        group_jids = set()
-        if "group_jid_row_id" in cl_cols:
-            group_jids = {
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT DISTINCT group_jid_row_id FROM call_log WHERE group_jid_row_id IS NOT NULL AND group_jid_row_id > 0"
-                ).fetchall()
-            }
-        res = (contact_jids, group_jids)
-        _CALL_LOG_JIDS_CACHE[conn_key] = res
-        return res
-    except sqlite3.OperationalError:
-        return set(), set()
-
-
 def _query_android_chat_calls(
     conn: sqlite3.Connection,
     arch_conn: sqlite3.Connection | None,
@@ -1121,28 +1122,23 @@ def _query_android_chat_calls(
     if chat_type == "group" and not has_group:
         return []
 
-    present_contacts, present_groups = _get_call_log_present_jids(conn)
-    if chat_type == "group" and not present_groups:
-        return []
-    if chat_type != "group" and not present_contacts:
-        return []
-
+    # The call-log indexes already constrain the query to these exact chat IDs.
+    # Avoid a global connection-id cache, which can become stale when an idle
+    # connection is discarded and Python reuses its identity.
     contact_jid_ids, group_jid_ids = _resolve_android_call_targets(
         conn, arch_conn, chat_id, chat_type, row_ids_cache
     )
     if chat_type == "group":
-        matching_groups = group_jid_ids.intersection(present_groups)
-        if not matching_groups:
+        if not group_jid_ids:
             return []
-        target_ids = sorted(matching_groups)
+        target_ids = sorted(group_jid_ids)
         scope_ph = ",".join("?" * len(target_ids))
         scope_pred = f"cl.group_jid_row_id IN ({scope_ph})"
         scope_params: list = list(target_ids)
     else:
-        matching_contacts = contact_jid_ids.intersection(present_contacts)
-        if not matching_contacts:
+        if not contact_jid_ids:
             return []
-        target_ids = sorted(matching_contacts)
+        target_ids = sorted(contact_jid_ids)
         scope_ph = ",".join("?" * len(target_ids))
         if has_group:
             scope_pred = (

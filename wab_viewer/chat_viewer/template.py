@@ -14,7 +14,7 @@ HTML_TEMPLATE = (
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta id="meta-color-scheme" name="color-scheme" content="dark">
-  <title>WhatsApp Backup Tools</title>
+  <title>WhatsApp Backup Tools{% if active_archive %} — {{ active_archive.label }}{% endif %}</title>
   <link rel="icon" type="image/svg+xml" href="{{ base_path }}/static/favicon.svg">
   <style>"""
     + _PICO_CSS
@@ -50,6 +50,20 @@ HTML_TEMPLATE = (
       <h1>WhatsApp Backup Viewer</h1>
       <span class="subtitle">{{ output_root }}{% if platform_name %} • <span class="platform-badge">{{ platform_name }}</span>{% endif %}</span>
     </div>
+    {% if active_archive %}
+    <details id="archive-switcher">
+      <summary title="Switch archive" aria-label="Switch archive, current: {{ active_archive.label }}">
+        <span class="archive-switcher-caption">Account</span>
+        <span id="active-archive-label">{{ active_archive.label }}</span>
+      </summary>
+      <div class="archive-options">
+        <span class="archive-options-heading">Switch archive</span>
+        {% for archive in archives %}
+        <a href="{{ archive.url }}" title="{{ archive.root }}"{% if archive.url == active_archive.url %} aria-current="page"{% endif %}>{{ archive.label }}{% if archive.url == active_archive.url %}<span aria-hidden="true">✓</span>{% endif %}</a>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
     <button id="settings-btn" title="Settings" aria-label="Settings">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       <span class="settings-btn-label">Settings</span>

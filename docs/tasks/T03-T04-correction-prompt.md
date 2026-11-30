@@ -1,0 +1,29 @@
+# T03/T04 — Approved corrections
+
+> Corrections and focused independent re-review completed; both tasks are accepted for the synthetic scope. See the [final combined result](T03-T04-re-review.md#final-combined-result-2026-11-29). The scope below is retained as the approved acceptance history.
+
+**Assignment:** implement the operator-approved remaining corrections to T03 and T04 in one small increment. Both tasks are `changes-requested`. The shared uncommitted implementation is based on `db9062e` on `development/whatsapp-rework-2`; the exact reviewed checkpoint is recorded in the [combined review](T03-T04-review.md).
+
+Read `AGENTS.md`, the review's **Operator disposition**, the updated [specification](../specification.md) (WAB-01/02/06/10 and storage), and [T03](T03-device-snapshot-capture.md)/[T04](T04-cumulative-device-media.md). Inspect the current changes, including the four untracked Python files. Use the existing implementation and WAB helpers; do not reopen the bundle, prior research or withdrawn findings.
+
+## Scope
+
+1. **Device label (R03-04-01, narrowed).** Keep the current `--device` interface and authorized-device preflight. If persistent identity is unavailable, the operator-confirmed label is sufficient; make that reliance clear and retain the check against known contradictory identity. No additional identity registry or reassociation mechanism, transport pinning, phone-switch detection or associated test campaign. The operator keeps the same phone connected.
+
+2. **Contacts (R03-04-02; clarified WAB-06).** The valid retrieved address book belongs to the **new snapshot only**; earlier snapshot files remain immutable. The separate `sources/<device>/contacts/wa_contacts` is cumulative. Merge its existing known information with the new valid export: add newly identified contacts, replace a value only with a new meaningful value for the reliably identified same contact, and retain contacts/values absent from the new export (including phone deletions, blank names or placeholders). Reuse the existing contact parsing/normalization in `android_handler.py` and keep the result readable by WAB's contact reader; do not introduce fuzzy identity matching, a new contact system or history scans. Reject provider failures on stdout or stderr even when the exit status is 0. Failed/partial retrieval or failed cumulative update must not destroy the previous valid copy. Publish updates safely; a valid no-change merge is successful, not a failure. Keep this capture-only: no import, account, LID-resolution or Viewer changes.
+
+3. **Connection/discovery (R03-04-03, narrowed).** Reuse existing connection checks and error handling. Report a disconnected/unauthorized phone clearly; use a simple recheck if a failed/empty discovery makes the cause uncertain. If still connected, report a failed listing or no databases found/saved as the actual incomplete result. Missing optional roots and zero new media on an unchanged repeat are normal. No recursive permission probing, per-file connection polling or new device-research stage.
+
+4. **Known local integrity failure (R03-04-04).** Compare and persist the local SHA-256 mismatch before an independent remote digest can fail. Full verification must not lose known local corruption if the phone/digest tool becomes unavailable. A subsequent fast capture must not skip a known conflict solely on metadata.
+
+5. **Full-verification coverage (R03-04-05).** Explicit `--verify-media` must account for local media outside the inventory, including a file published before an inventory write failed and subsequently absent from the phone. Use a simple local path enumeration in explicit verification if needed; report unverified files with missing evidence as incomplete, preserve their bytes, and distinguish unavailable device listings from confirmed absence. No automatic recovery/repair system, extra persistent copies, or local-tree/content scan in normal fast mode.
+
+**Not correction requirements:** R03-04-06 (exceptional ancestor-path collisions may remain incomplete without overwriting), R03-04-07 (local device identifiers may appear in logs; never log keys/contact contents or commit real logs), and R03-04-08 (the existing payload-byte counter is sufficient; no retry/wire-level accounting). Do not change upstream archive/restore/update-metadata/iOS behavior or extend scope into later tasks.
+
+## Verification and handoff
+
+Use the existing synthetic fixtures. Add only targeted regression coverage for the actual changes: a repeat with a renamed/new/omitted/blank contact and unchanged previous snapshot; partial contacts with a provider error on stderr and exit 0; simple label/connection error cases if not already covered; local corruption plus remote digest failure followed by a fast repeat; and a retained unindexed media file under explicit verification. Reuse the existing unchanged-repeat test (zero media pulls, device digests and saved-file rehashes). No new mutation campaign, broad suites, synthetic stress tests or benchmarks.
+
+Run `pytest tests/archiver/test_capture.py tests/archiver/test_capture_media.py tests/archiver/test_adb_extractor.py tests/archiver/test_cli_and_restore.py` and Ruff lint/format on touched code; if the contact reader is changed, also run its relevant existing tests. Record actual results and remaining limitations in both task records. Leave both `ready-for-review` when the active criteria are met, with a stable diff/checkpoint reference; do not mark them accepted or commit/push without authorization.
+
+Stop after implementation and handoff. The next independent review is restricted to these corrections and affected regressions; the operator plans the real-phone first/repeat capture check immediately afterward. Do not connect to the phone or measure USB performance in this assignment.

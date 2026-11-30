@@ -193,7 +193,7 @@ function isLightboxMedia(m) {
   }
 
   function _createLightboxMediaElement(msg) {
-    const src = MEDIA + msg.archive_path;
+    const src = mediaUrl(msg.archive_path);
     const mt = msg.media_type;
     let media;
     if ((mt === 'video' || mt === 'gif') && !src.toLowerCase().endsWith('.gif')) {
@@ -220,7 +220,7 @@ function isLightboxMedia(m) {
       const nextMsg = lightboxItems[nextIdx];
       if (nextMsg && !nextMsg.is_missing && (nextMsg.media_type === 'image' || nextMsg.media_type === 'sticker')) {
         const img = new Image();
-        img.src = MEDIA + nextMsg.archive_path;
+        img.src = mediaUrl(nextMsg.archive_path);
       }
     }
     const prevIdx = _nextLightboxIndex(index, -1);
@@ -228,7 +228,7 @@ function isLightboxMedia(m) {
       const prevMsg = lightboxItems[prevIdx];
       if (prevMsg && !prevMsg.is_missing && (prevMsg.media_type === 'image' || prevMsg.media_type === 'sticker')) {
         const img = new Image();
-        img.src = MEDIA + prevMsg.archive_path;
+        img.src = mediaUrl(prevMsg.archive_path);
       }
     }
   }
@@ -258,7 +258,7 @@ function isLightboxMedia(m) {
         if (!lbVid) {
           lbVid = document.createElement('video');
           lbVid.className = 'lb-live-video';
-          lbVid.src = MEDIA + msg.live_photo_path;
+          lbVid.src = mediaUrl(msg.live_photo_path);
           lbVid.autoplay = true;
           lbVid.loop = true;
           lbVid.muted = true;
@@ -472,12 +472,11 @@ function isLightboxMedia(m) {
 
   function showLightbox(msg) {
     if (!msg || msg.is_missing) return;
-    // Navigate the chat's currently-loaded media (chronological), not the stale
-    // gallery list. msg is the same object reference held in msgList, so identity
-    // lookup gives its position. Falls back to a single-item view if not found.
     lightboxContext = 'chat';
-    lightboxItems = msgList.filter(isLightboxMedia);
-    lightboxIndex = lightboxItems.indexOf(msg);
+    lightboxItems = msgList.flatMap(mediaVariants).filter(isLightboxMedia);
+    lightboxIndex = lightboxItems.findIndex(item =>
+      item.msg_id === msg.msg_id && item.archive_path === msg.archive_path
+    );
     if (lightboxIndex === -1) {
       lightboxItems = [msg];
       lightboxIndex = 0;

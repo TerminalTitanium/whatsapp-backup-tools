@@ -1,124 +1,74 @@
-[← Back to Archiver Overview](index.md) • [CLI Reference](command-reference.md) • [Configuration](configuration.md) • [Recipes](recipes.md) • [Main Readme](../../README.md)
+[← Back to Archiver Overview](index.md) • [CLI Reference](command-reference.md) • [Main Readme](../../README.md)
 
-# iOS Setup
+# iPhone and iPad backup testing (beta)
 
-WhatsApp on iOS stores its database and media inside an iPhone backup. The archiver reads the backup directly via `--ios-backup`, resolving all chats, media files, and auxiliary databases automatically.
+This release includes the existing standalone iOS archive and Viewer workflow and a new read-only backup check. The workflow has been exercised with synthetic iOS backup fixtures; **no extraction from a physical iPhone has yet been performed or verified for this release**. iPhone and iPad owners are invited to test their own local backups and report compatibility.
 
----
+The managed Android `capture`, `import`, and `replay` commands do not support iOS input. Do not combine an iOS test archive with an existing managed account or archive from another device.
 
-## Important: WhatsApp In-App E2E Encrypted Backup
+## 1. Select a completed local backup
 
-**WhatsApp in-app E2E encrypted backup** must be **disabled** before creating the iPhone backup:
+Use your own iPhone or iPad backup created with Finder on macOS or Apple Devices / iTunes on Windows. See [Apple's official backup instructions](https://support.apple.com/en-us/118426). Wait until backup creation is finished before running the tools. Do not change any device or backup security settings just to run the check. Prefer working with a protected local copy of an existing backup.
 
-```
-WhatsApp Settings → Chats → Chat Backup → End-to-end Encrypted Backup → Turn Off
-```
+Select the individual backup directory containing `Manifest.plist` and `Manifest.db`, rather than the parent directory containing multiple backups. See [Apple’s backup location instructions](https://support.apple.com/en-gb/108809). Typical locations include:
 
-> ⚠️ **Why this is required:** WhatsApp's in-app E2E encryption encrypts the internal SQLite database (`ChatStorage.sqlite`) with a separate client-side key before writing it to disk. This is separate from iPhone backup encryption. If enabled, the database inside the iPhone backup cannot be read.
->
-> **iPhone backup encryption is fully supported** — you can safely encrypt your entire iPhone backup in Finder or the Apple Devices app.
+| Operating system | Tool | Parent backup directory |
+|---|---|---|
+| macOS | Finder | `~/Library/Application Support/MobileSync/Backup/` |
+| Windows | Apple Devices / iTunes | `%USERPROFILE%\Apple\MobileSync\Backup\` or `%APPDATA%\Apple Computer\MobileSync\Backup\` |
 
----
+The standalone archive requires a readable WhatsApp `ChatStorage.sqlite` database in the backup. It cannot read encrypted or incompatible application databases. Device-level backup encryption and WhatsApp in-app backup encryption are distinct.
 
-## Step 1 — Create a Device Backup
+## 2. Run the read-only compatibility check
 
-Connect your iPhone or iPad to your computer via USB cable.
+After installing the project, replace the example path with the actual selected backup directory:
 
-### macOS (Finder)
-1. Open **Finder** and select your device in the sidebar.
-2. Under the **General** tab, select **"Back up all of the data on your iPhone to this Mac"**.
-3. Choose whether to encrypt the backup:
-   - **Unencrypted**: Faster, but excludes saved passwords and health data.
-   - **Encrypted**: Recommended. Set a memorable password (needed for `--ios-password`).
-4. Click **Back Up Now** and wait for completion.
-
-### Windows (Apple Devices App or iTunes)
-- **Modern Windows (Recommended)**: Install [Apple Devices](https://apps.microsoft.com/detail/9NP83LWLPZ9K) from the Microsoft Store. Connect your device, select it, choose backup destination (**This computer**), and click **Back Up Now**.
-- **Classic Windows (iTunes)**: Open iTunes, click the phone icon in the top toolbar, select **This computer**, and click **Back Up Now**.
-
----
-
-## Step 2 — Locate the Backup Directory
-
-The backup directory is the folder containing `Manifest.db`. Look for your device's Unique Device Identifier (UDID):
-
-| Operating System | Tool Used | Backup Directory Path |
-| :--- | :--- | :--- |
-| **macOS** | Finder | `~/Library/Application Support/MobileSync/Backup/<UDID>/` |
-| **Windows** | Apple Devices App | `C:\Users\<Username>\Apple\MobileSync\Backup\<UDID>\` |
-| **Windows** | iTunes (Desktop) | `%AppData%\Apple Computer\MobileSync\Backup\<UDID>\` |
-| **Windows** | iTunes (Store) | `%UserProfile%\Apple\MobileSync\Backup\<UDID>\` |
-
-> 💡 **Tip for finding the folder quickly on Windows:** Press `Win + R`, paste `%AppData%\Apple Computer\MobileSync\Backup` or `%UserProfile%\Apple\MobileSync\Backup`, and press Enter.
-
----
-
-## Step 3 — Run the Archiver
-
-### Unencrypted Backup
-
-```bash
-wab-archiver archive \
-  --ios-backup "~/Library/Application Support/MobileSync/Backup/<UDID>" \
-  --output "/path/to/output" \
-  --dry-run
+```text
+wab-archiver check-ios-backup --ios-backup "/path/to/completed/backup"
 ```
 
-### Encrypted iPhone Backup
+For WhatsApp Business, add `--business`. A backup may contain both apps; the check chooses regular WhatsApp by default and Business only when explicitly requested. Neither account's results are combined.
 
-If your iPhone backup is password-protected, provide `--ios-password`:
+For an unencrypted backup, the check validates the selected app's required iOS schema and prints aggregate chat and message counts and whether `ContactsV2.sqlite` is present. It does not write an archive, copy files, print contact identifiers or message text, or check media completeness. A readable result does not establish archive compatibility or complete data coverage. An incompatible database, incomplete backup, or separately stored nonempty chat database write-ahead log yields a nonzero exit status; please report that outcome.
 
-```bash
-wab-archiver archive \
-  --ios-backup "~/Library/Application Support/MobileSync/Backup/<UDID>" \
-  --ios-password your_backup_password \
-  --output "/path/to/output" \
-  --dry-run
+For an encrypted device backup, the check detects encryption and stops with a nonzero exit status without unlocking it. The existing standalone archive command has a password-based backend for the owner's known backup password; that capability has not been validated on a physical iPhone in this release. Do not upload your backup or share any password.
+
+## 3. Build a standalone test archive
+
+Choose a **new, empty local destination outside the backup directory and outside any existing archive**. Keep the destination private: it contains readable messages, media and diagnostic files. Replace both paths below.
+
+```text
+wab-archiver archive --ios-backup "/path/to/completed/backup" --output "/path/to/iphone-test-archive"
 ```
 
-> 💡 On Windows, replace `\` with `` ` `` (PowerShell) or `^` (cmd.exe).  
-> 💡 **Paths with spaces:** Windows backup paths often contain spaces (e.g. `C:\Users\John Doe\Apple\...`) — always wrap paths in double quotes.
+Add `--business` for a separate WhatsApp Business test archive. Never use the same output for both apps.
 
----
+The existing archive command also accepts `--ios-password` for a device backup encrypted with a password you know. If you choose to test that option, keep the password local (command-line arguments may be visible in shell history and process listings). The read-only preflight cannot verify encrypted backups. There is no support for password recovery or inaccessible application-encrypted databases.
 
-## How iOS Backup Extraction Works
+Note that the archive command's `--dry-run` is not the same as the read-only backup check: it can prepare database copies and write diagnostic files. Use the read-only check if you only want a compatibility result without an archive.
 
-1. **Manifest Parsing (`Manifest.db`)**: The archiver opens the backup's SQLite manifest to locate WhatsApp's AppGroup container:
-   - Standard WhatsApp: `AppDomainGroup-group.net.whatsapp.WhatsApp.shared`
-   - WhatsApp Business: `AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared`
-2. **Encrypted Backups**: When `--ios-password` is provided, the archiver unlocks the backup keybag using PBKDF2 + AES-GCM/CBC, decrypting files transparently on the fly without writing unencrypted intermediate backups to disk.
-3. **Differential Storage**: Apple's backup engine is differential — files that have not changed since the last backup are retained, and only modified files are updated. You can re-run the archiver on the same backup folder over time.
-4. **Auxiliary Databases Extraction**: During archiving, all essential databases are extracted and preserved into `<output>/Whatsapp Databases/`:
-   - `ChatStorage.sqlite` (Primary message store)
-   - `ContactsV2.sqlite` (Address book contacts & LIDs)
-   - `ExtChatDatabase.sqlite` (HD media associations & parent/child links)
-   - `MessagingInfraDatabase.sqlite` (Read/delivery receipts ledger)
-   - `LID.sqlite` (LID account phone mappings)
-   - `Labels.sqlite` (WhatsApp Business labels)
-   - `CallHistory.sqlite` (Call event logs)
+## 4. Open and inspect the archive
 
----
+```text
+wab-viewer "/path/to/iphone-test-archive"
+```
 
-## Troubleshooting
+The Viewer opens a local web interface. Check whether:
 
-### "Manifest.db not found"
-- Verify the path passed to `--ios-backup` points directly to the `<UDID>` directory containing `Manifest.db`, not to the parent `Backup/` folder.
-- If you backed up with macOS Finder, ensure Terminal has **Full Disk Access** in `System Settings → Privacy & Security → Full Disk Access` to access `~/Library/Application Support/MobileSync/`.
+- A recent chat and a group chat appear, with the expected message direction and timestamps.
+- A phrase known to occur in the backup appears in search results.
+- A photo or document available in the backup can be opened.
+- Contact names and optional iOS-specific details, such as reactions, appear where expected.
 
-### "Decryption failed / Incorrect password"
-- The password is the **iPhone backup encryption password** set in Finder or Apple Devices, NOT your Apple ID password or device lockscreen PIN.
-- If you forgot your backup password, Apple allows resetting it on the device: `Settings → General → Transfer or Reset iPhone → Reset → Reset All Settings` (this resets backup password without deleting device data, allowing you to create a new backup with a new password).
+If the output appears incomplete, compare it with your own WhatsApp history privately. A backup may omit data; missing media is not proof of a tool failure.
 
-### "No WhatsApp data found in backup"
-- Ensure WhatsApp was installed and active on the device during the backup.
-- If you use WhatsApp Business, the archiver automatically detects `WhatsAppSMB.shared`. Ensure the app had chats present when the backup ran.
+## 5. Report your beta test
 
----
+Please use the project's issue tracker with the following information, in English:
 
-## Next Steps
+- Tool version (`wab-archiver --version`), host OS, iOS version, and WhatsApp version (regular or Business).
+- Whether the local device backup was encrypted (no password).
+- Which step passed or failed: check, archive, chat list, search, or attachments.
+- The error category or a brief redacted error excerpt. Aggregate message/chat counts are optional; share only if comfortable.
 
-Now that your iOS backup is configured:
-
-1. 📖 Review the **[Command Reference](command-reference.md)** and **[Recipes](recipes.md)** for advanced options (filtering by date, deduplication, deleted messages preservation).
-2. 🧪 Run your command with `--dry-run` to preview the media organization and message count.
-3. 🌐 Launch the **[WhatsApp Backup Viewer](../viewer/index.md)** to browse your conversations with full iOS receipts, reactions, and polls.
+Do **not** attach backup files, databases, archive folders, reports, full logs, screenshots containing conversation content, recovery keys, passwords, phone numbers, device identifiers, or local file paths. Replace private information with placeholders. No real iPhone compatibility claim will be made from synthetic tests alone.

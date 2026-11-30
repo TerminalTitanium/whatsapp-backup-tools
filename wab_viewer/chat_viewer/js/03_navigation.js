@@ -109,8 +109,7 @@
     const avatar = document.createElement('div');
     avatar.className = 'chat-item-avatar';
     const avatarKey = chat.phone_number || chat.id || chat.display_name;
-    avatar.style.backgroundColor = getAvatarColor(avatarKey);
-    avatar.textContent = getInitials(chat.display_name);
+    renderLocalAvatar(avatar, chat.display_name, avatarKey, chat.type, chat.id);
     avatar.setAttribute('aria-hidden', 'true');
     el.appendChild(avatar);
 
@@ -147,7 +146,7 @@
 
     const q = (searchQuery || '').trim().toLowerCase();
     const matches = q
-      ? archivedChats.filter(c => (c.display_name || '').toLowerCase().includes(q) || (c.last_msg_preview || '').toLowerCase().includes(q) || String(c.id || '').toLowerCase().includes(q))
+      ? archivedChats.filter(c => (c.display_name || '').toLowerCase().includes(q) || (c.last_msg_preview || '').toLowerCase().includes(q) || String(c.type === 'contact' ? c.phone_number ?? c.id : c.id).toLowerCase().includes(q))
       : archivedChats;
 
     if (matches.length === 0) {
@@ -463,8 +462,8 @@
     const avatarEl = document.getElementById('chat-header-avatar');
     if (avatarEl) {
       const avatarKey = chat.phone_number || chat.id || chat.display_name;
-      avatarEl.style.backgroundColor = getAvatarColor(avatarKey);
-      avatarEl.textContent = getInitials(chat.display_name);
+      renderLocalAvatar(avatarEl, chat.display_name, avatarKey, chat.type, chat.id);
+      refreshLocalAvatars();
     }
 
     const subtitleEl = document.getElementById('chat-subtitle');
@@ -476,7 +475,7 @@
         }
         subtitleEl.innerHTML = subHtml;
       } else {
-        const formattedPhone = formatPhoneNumber(chat.phone_number || chat.id);
+        const formattedPhone = formatPhoneNumber(chat.phone_number ?? chat.id);
         let subHtml = formattedPhone ? esc(formattedPhone) : '';
         if (chat.is_preserved_only) {
           subHtml += (subHtml ? ' ' : '') + '<span class="chat-preserved-tag" title="Preserved from backup • Chat deleted on device">Preserved</span>';

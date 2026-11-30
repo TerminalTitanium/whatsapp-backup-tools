@@ -22,6 +22,65 @@
     #header .subtitle { font-size: 11px; color: var(--text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #header .platform-badge { color: var(--accent); font-weight: 600; }
 
+    #archive-switcher {
+      position: relative;
+      margin: 0 0 0 auto;
+      flex-shrink: 0;
+      max-width: 45%;
+      color: var(--text);
+      font-size: 13px;
+      border: 0;
+    }
+    #archive-switcher summary {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+      margin: 0;
+      color: var(--text);
+    }
+    #archive-switcher summary::after { flex-shrink: 0; }
+    .archive-switcher-caption { color: var(--text-muted); font-size: 11px; }
+    #active-archive-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .archive-options {
+      position: absolute;
+      z-index: 50;
+      right: 0;
+      top: calc(100% + 6px);
+      width: max-content;
+      max-width: min(320px, 80vw);
+      min-width: 180px;
+      max-height: 55vh;
+      overflow: auto;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 4px 18px rgba(0, 0, 0, .18);
+      background: var(--surface);
+    }
+    .archive-options-heading { display: block; padding: 6px 10px; color: var(--text-muted); font-size: 11px; }
+    .archive-options a {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 5px;
+      color: var(--text);
+      text-decoration: none;
+      overflow-wrap: anywhere;
+    }
+    .archive-options a:hover, .archive-options a:focus-visible { background: var(--surface2); }
+    .archive-options a[aria-current="page"] { color: var(--accent); font-weight: 600; }
+    @media (max-width: 600px) {
+      .archive-switcher-caption { display: none; }
+      #archive-switcher { max-width: 50%; }
+    }
+
     #settings-btn {
       background: none;
       border: 1px solid transparent;

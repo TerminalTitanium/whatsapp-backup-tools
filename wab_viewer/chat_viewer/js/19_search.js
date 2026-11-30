@@ -67,7 +67,7 @@
     const ql = q.toLowerCase();
     const chatMatches = allChats.filter(c => {
       if (c.display_name && c.display_name.toLowerCase().includes(ql)) return true;
-      if (c.id && c.id.toLowerCase().includes(ql)) return true;
+      if (c.type !== 'contact' && c.id && c.id.toLowerCase().includes(ql)) return true;
       if (c.phone_number && c.phone_number.toLowerCase().includes(ql)) return true;
       if (c.description && c.description.toLowerCase().includes(ql)) return true;
       return false;
@@ -106,7 +106,7 @@
       const desc = (chat.description || '').trim();
       subHtml = desc ? highlight(desc.replace(/\s+/g, ' '), q) : 'Group chat';
     } else {
-      const formattedPhone = formatPhoneNumber(chat.phone_number || chat.id);
+      const formattedPhone = formatPhoneNumber(chat.phone_number ?? chat.id);
       subHtml = formattedPhone ? highlight(formattedPhone, q) : '';
     }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sqlite3
 import subprocess
 from unittest.mock import MagicMock, patch
@@ -327,6 +328,40 @@ class TestPullContacts:
             with pytest.raises(subprocess.CalledProcessError):
                 adb.pull_contacts(str(tmp_path), logger=logger)
 
+    _PROVIDER_ERROR = (
+        "Error while accessing provider:com.android.contacts\n"
+        "java.lang.SecurityException: Permission Denial\n"
+    )
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            _PROVIDER_ERROR,
+            "No result found.\n",
+            "Row: 0 display_name=Test, data1=10000000001@s.whatsapp.net\n" + _PROVIDER_ERROR,
+        ],
+        ids=["provider-error", "no-rows", "rows-then-error"],
+    )
+    def test_strict_rejects_invalid_output_without_writing(self, logger, tmp_path, raw):
+        mock_result = MagicMock(stdout=raw.encode())
+        with patch("wab_archiver.adb_extractor.subprocess.run", return_value=mock_result):
+            with pytest.raises(RuntimeError):
+                adb.pull_contacts(str(tmp_path), logger=logger, strict=True)
+        assert not (tmp_path / "wa_contacts").exists()
+
+    def test_strict_accepts_rows(self, logger, tmp_path):
+        raw = "Row: 0 display_name=Test, data1=10000000001@s.whatsapp.net\n"
+        mock_result = MagicMock(stdout=raw.encode())
+        with patch("wab_archiver.adb_extractor.subprocess.run", return_value=mock_result):
+            dest = adb.pull_contacts(str(tmp_path), logger=logger, strict=True)
+        assert "10000000001@s.whatsapp.net" in open(dest, encoding="utf-8").read()
+
+    def test_default_keeps_original_lenient_behavior(self, logger, tmp_path):
+        mock_result = MagicMock(stdout=self._PROVIDER_ERROR.encode())
+        with patch("wab_archiver.adb_extractor.subprocess.run", return_value=mock_result):
+            dest = adb.pull_contacts(str(tmp_path), logger=logger)
+        assert "Error while accessing provider" in open(dest, encoding="utf-8").read()
+
 
 class TestGetDeviceSerial:
     def test_returns_serial(self, logger):
@@ -483,6 +518,206 @@ class TestEnumerateRemoteFiles:
 
 
 _EMPTY_MD5_HEX = "d41d8cd98f00b204e9800998ecf8427e"
+_EMPTY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def _completed(stdout: bytes) -> MagicMock:
+    return MagicMock(returncode=0, stdout=stdout, stderr=b"")
+
+
+class TestListRemoteTree:
+    ROOT = "/storage/emulated/0/WhatsApp Business/Databases"
+
+    def _list(self, logger, stdout=None, side_effect=None):
+        with patch(
+            "wab_archiver.adb_extractor._run_adb",
+            return_value=_completed(stdout) if stdout is not None else None,
+            side_effect=side_effect,
+        ) as mock_run:
+            result = adb.list_remote_tree(self.ROOT, logger)
+        return result, mock_run
+
+    def test_parses_entries_and_quotes_root(self, logger):
+        stdout = (
+            f"20\t1764300000.5\t{self.ROOT}/msgstore.db.crypt15\r\n"
+            f"7\t1764300001.0\t{self.ROOT}/sub/name with\ttab.db\r\n"
+            "WAB_LISTING_END\r\n"
+        ).encode()
+        (state, entries, error), mock_run = self._list(logger, stdout)
+        assert (state, error) == ("listed", None)
+        assert entries == [
+            (f"{self.ROOT}/msgstore.db.crypt15", 20, "1764300000.5"),
+            (f"{self.ROOT}/sub/name with\ttab.db", 7, "1764300001.0"),
+        ]
+        script = mock_run.call_args[0][0][2]
+        assert "'/storage/emulated/0/WhatsApp Business/Databases'" in script
+        assert "-printf" in script
+        assert mock_run.call_count == 1
+
+    @pytest.mark.parametrize("diagnostic_stream", ["stderr", "stdout"])
+    def test_unsupported_printf_uses_batched_stat(self, logger, diagnostic_stream):
+        message = b"find: bad arg '-printf'\n"
+        primary = (
+            subprocess.CalledProcessError(1, "adb", b"", message)
+            if diagnostic_stream == "stderr"
+            else _completed(message)
+        )
+        path = f"{self.ROOT}/sub/name with\ttab.db"
+        fallback = _completed(f"20\t1764300000\t{path}\r\nWAB_LISTING_END\r\n".encode())
+        (state, entries, error), mock_run = self._list(logger, side_effect=[primary, fallback])
+        assert (state, entries, error) == ("listed", [(path, 20, "1764300000")], None)
+        assert mock_run.call_count == 2
+        tokens = shlex.split(mock_run.call_args_list[1].args[0][2])
+        pipefail = tokens.index("set")
+        assert tokens[pipefail : pipefail + 4] == ["set", "-o", "pipefail", "&&"]
+        start = tokens.index("find")
+        assert tokens[start : start + 16] == [
+            "find",
+            self.ROOT,
+            "-type",
+            "f",
+            "-print0",
+            "|",
+            "xargs",
+            "-0",
+            "-r",
+            "-n",
+            "64",
+            "-s",
+            "32768",
+            "stat",
+            "-c",
+            "%s\t%Y\t%n",
+        ]
+
+    def test_stat_error_does_not_allow_partial_listing(self, logger):
+        primary = subprocess.CalledProcessError(1, "adb", b"", b"find: bad arg '-printf'\n")
+        fallback = _completed(f"20\t1764300000\t{self.ROOT}/a\nWAB_LISTING_END\n".encode())
+        fallback.stderr = b"stat: inaccessible file: Permission denied\n"
+        (state, entries, error), mock_run = self._list(logger, side_effect=[primary, fallback])
+        assert (state, entries) == ("failed", [])
+        assert "Permission denied" in error
+        assert mock_run.call_count == 2
+
+    def test_failed_fallback_pipeline_rejects_partial_output(self, logger):
+        primary = subprocess.CalledProcessError(1, "adb", b"", b"find: bad arg '-printf'\n")
+        partial = f"20\t1764300000\t{self.ROOT}/a\n".encode()
+        fallback = subprocess.CalledProcessError(1, "adb", partial, b"")
+        (state, entries, error), mock_run = self._list(logger, side_effect=[primary, fallback])
+        assert (state, entries, error) == ("failed", [], "exit status 1")
+        assert mock_run.call_count == 2
+
+    def test_empty_directory_is_listed(self, logger):
+        (state, entries, _), _ = self._list(logger, b"WAB_LISTING_END\n")
+        assert (state, entries) == ("listed", [])
+
+    def test_absent_and_inaccessible_roots(self, logger):
+        assert self._list(logger, b"WAB_ROOT_ABSENT\n")[0][0] == "absent"
+        state, _, error = self._list(logger, b"WAB_ROOT_DENIED\n")[0]
+        assert state == "inaccessible" and error
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            b"",
+            b"find: Unknown option '-printf'\n",
+            b"20\t1\t/storage/emulated/0/WhatsApp Business/Databases/a\n",  # no end marker
+            b"x\t1\t/storage/emulated/0/WhatsApp Business/Databases/a\nWAB_LISTING_END\n",
+            b"20\t1\t/elsewhere/a\nWAB_LISTING_END\n",
+        ],
+        ids=["empty-output", "unsupported", "unfinished", "bad-size", "outside-root"],
+    )
+    def test_incomplete_or_unparseable_listing_fails(self, logger, stdout):
+        (state, entries, error), _ = self._list(logger, stdout)
+        assert state == "failed"
+        assert entries == [] and error
+
+    def test_adb_error_fails(self, logger):
+        err = subprocess.CalledProcessError(1, "adb", b"", b"error: device offline")
+        (state, _, error), mock_run = self._list(logger, side_effect=err)
+        assert state == "failed"
+        assert "offline" in error
+        assert mock_run.call_count == 1
+
+    def test_timeout_fails(self, logger):
+        (state, _, error), _ = self._list(logger, side_effect=RuntimeError("timed out"))
+        assert (state, error) == ("failed", "timed out")
+
+
+class TestProbeDigestTool:
+    def test_prefers_sha256(self, logger):
+        with patch(
+            "wab_archiver.adb_extractor._run_adb",
+            return_value=_completed(f"{_EMPTY_SHA256_HEX}  -\n".encode()),
+        ):
+            assert adb.probe_digest_tool(logger) == ("sha256", "sha256sum")
+
+    def test_falls_back_to_md5(self, logger):
+        missing = subprocess.CalledProcessError(127, "adb", b"", b"sha256sum: not found")
+        with patch(
+            "wab_archiver.adb_extractor._run_adb",
+            side_effect=[missing, _completed(f"{_EMPTY_MD5_HEX}  -\n".encode())],
+        ):
+            assert adb.probe_digest_tool(logger) == ("md5", "md5sum")
+
+    def test_wrong_output_is_not_trusted(self, logger):
+        with patch(
+            "wab_archiver.adb_extractor._run_adb", return_value=_completed(b"usage: sha256sum\n")
+        ):
+            assert adb.probe_digest_tool(logger) is None
+
+
+class TestRemoteFileDigest:
+    def test_parses_and_quotes_literal_path(self, logger):
+        path = "/storage/x/WhatsApp Business/a$b'c.db"
+        with patch(
+            "wab_archiver.adb_extractor._run_adb",
+            return_value=_completed(f"{_EMPTY_SHA256_HEX.upper()}  {path}\n".encode()),
+        ) as mock_run:
+            digest = adb.remote_file_digest(path, "sha256sum", logger, timeout=500)
+        assert digest == _EMPTY_SHA256_HEX
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:2] == ["adb", "shell"]
+        assert cmd[2] == f"sha256sum {shlex.quote(path)}"
+        assert mock_run.call_args[0][2] == 500
+
+    @pytest.mark.parametrize("stdout", [b"", b"sha256sum: /x: No such file or directory\n"])
+    def test_unexpected_output_raises(self, logger, stdout):
+        with patch("wab_archiver.adb_extractor._run_adb", return_value=_completed(stdout)):
+            with pytest.raises(RuntimeError):
+                adb.remote_file_digest("/x", "sha256sum", logger, timeout=1)
+
+
+class TestDeviceIdentity:
+    def test_reads_properties(self, logger):
+        with patch(
+            "wab_archiver.adb_extractor._run_adb",
+            return_value=_completed(b"SYNTH0001\r\nAcme\r\nPhone One\r\n"),
+        ):
+            identity = adb.get_device_identity(logger)
+        assert identity == {"serialno": "SYNTH0001", "manufacturer": "Acme", "model": "Phone One"}
+
+    def test_missing_properties_are_empty(self, logger):
+        with patch("wab_archiver.adb_extractor._run_adb", return_value=_completed(b"\n")):
+            identity = adb.get_device_identity(logger)
+        assert identity == {"serialno": "", "manufacturer": "", "model": ""}
+
+
+class TestTransferHelpers:
+    def test_transfer_timeout_scales_with_size(self):
+        assert adb.transfer_timeout(0) == adb._ADB_TIMEOUT
+        assert adb.transfer_timeout(600 * 1024 * 1024) == adb._ADB_TIMEOUT + 600
+
+    def test_run_adb_passes_custom_timeout(self, logger):
+        mock = MagicMock(returncode=0, stdout=b"", stderr=b"")
+        with patch("wab_archiver.adb_extractor.subprocess.run", return_value=mock) as mock_run:
+            adb._run_adb(["adb", "pull", "/r", "/l"], logger, timeout=900)
+        assert mock_run.call_args.kwargs["timeout"] == 900
+
+    def test_pull_remote_file_passes_path_literally(self, logger):
+        with patch("wab_archiver.adb_extractor._run_adb") as mock_run:
+            adb.pull_remote_file("/r/a b$c", "/l/x.part", logger, timeout=200)
+        mock_run.assert_called_once_with(["adb", "pull", "/r/a b$c", "/l/x.part"], logger, 200)
 
 
 class TestRemoteMd5:

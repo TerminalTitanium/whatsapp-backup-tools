@@ -324,24 +324,24 @@ def test_apply_entity_modifications_group_past_participant_user(mock_db, tmp_pat
 
 def test_apply_entity_modifications_skips_unknown_tables(mock_db, tmp_path):
     conn = sqlite3.connect(mock_db)
-    # Ensure a dummy user_device table exists
+    # Ensure a dummy unknown_entity table exists
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS user_device (_id INTEGER PRIMARY KEY, user_jid_row_id INTEGER)"
+        "CREATE TABLE IF NOT EXISTS unknown_entity (_id INTEGER PRIMARY KEY, user_jid_row_id INTEGER)"
     )
     conn.commit()
 
-    mod_json = tmp_path / "user_device_modified_1.json"
+    mod_json = tmp_path / "unknown_entity_modified_1.json"
     mod_json.write_text(
         json.dumps([{"_id": 1, "user_jid_row_id": 999}]),
         encoding="utf-8",
     )
 
     count = increment_merger.apply_entity_modifications(
-        conn, "user_device", str(mod_json), logger, None
+        conn, "unknown_entity", str(mod_json), logger, None
     )
     assert count == 0
     # Table must not have been modified
-    assert conn.execute("SELECT COUNT(*) FROM user_device").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM unknown_entity").fetchone()[0] == 0
     conn.close()
 
 
@@ -411,18 +411,20 @@ def test_apply_entity_deletions_group_past_participant_user_by_composite(mock_db
 def test_apply_entity_deletions_skips_unknown_tables(mock_db, tmp_path):
     conn = sqlite3.connect(mock_db)
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS user_device (_id INTEGER PRIMARY KEY, user_jid_row_id INTEGER)"
+        "CREATE TABLE IF NOT EXISTS unknown_entity (_id INTEGER PRIMARY KEY, user_jid_row_id INTEGER)"
     )
-    conn.execute("INSERT INTO user_device (_id, user_jid_row_id) VALUES (1, 100)")
+    conn.execute("INSERT INTO unknown_entity (_id, user_jid_row_id) VALUES (1, 100)")
     conn.commit()
 
-    del_json = tmp_path / "user_device_deleted_1.json"
+    del_json = tmp_path / "unknown_entity_deleted_1.json"
     del_json.write_text(json.dumps({"deleted_ids": [1]}), encoding="utf-8")
 
-    count = increment_merger.apply_entity_deletions(conn, "user_device", str(del_json), logger, {})
+    count = increment_merger.apply_entity_deletions(
+        conn, "unknown_entity", str(del_json), logger, {}
+    )
     assert count == 0
     # Row must remain intact
-    assert conn.execute("SELECT COUNT(*) FROM user_device WHERE _id = 1").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM unknown_entity WHERE _id = 1").fetchone()[0] == 1
     conn.close()
 
 

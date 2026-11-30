@@ -6,9 +6,12 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, Full, LifoQueue
 from typing import TYPE_CHECKING
 
-from .db_cache import _ensure_jid_map_resolved, _find_ios_db
+from .db_cache import _ensure_jid_map_resolved, _find_ios_db, get_cache_db_path
+from .managed_contacts import ManagedContactResolution, contact_revision, resolve_managed_contacts
+from .preserved_routes import use_retained_routes
 
 if TYPE_CHECKING:
     from flask import Flask
@@ -111,6 +114,8 @@ class SchemaCapabilities:
     has_msg_origin: bool
     has_ios_media_origin: bool
     has_audio_data: bool
+    managed_android: bool = False
+    has_managed_attachments: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,7 @@ class QuerySet:
     ios_is_document_undownloaded: str
     android_media_id_select: str | None = None
     ios_media_id_select: str | None = None
+    android_gallery_select: str | None = None
 
 
 _ALLOWED_MEDIA_CONTAINERS = ("Contacts", "Groups")
@@ -170,6 +176,32 @@ def _discover_allowed_media_roots(output_root: Path) -> list[Path]:
     return roots
 
 
+def collection_media_path_allowed(ctx, path: Path) -> bool:
+    """Keep media and thumbnail paths within the selected collection member.
+
+    Single-root Viewer retains its historical path behavior. A collection
+    member may still use its own external Contacts/Groups storage, but not a
+    different member's root or overlapping external media directory.
+    """
+    other_roots = getattr(ctx, "other_archive_roots", None)
+    if other_roots is None:
+        return True
+    try:
+        resolved = path.resolve()
+        if not any(
+            resolved.is_relative_to(root) for root in _discover_allowed_media_roots(ctx.output_root)
+        ):
+            return False
+        return not any(
+            resolved.is_relative_to(media_root)
+            for root in other_roots
+            for media_root in _discover_allowed_media_roots(root)
+            if not media_root.is_relative_to(ctx.output_root)
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 class ViewerContext:
     """Encapsulates all per-app database connections, locks, capabilities, and SQL queries."""
 
@@ -197,6 +229,12 @@ class ViewerContext:
         self.cache_conn = cache_conn
         self.archive_conn = archive_conn
         self.wa_local = threading.local()
+        # The threaded development server creates a new worker for each HTTP
+        # request. Reuse managed Android connections and their costly temporary
+        # identity tables, but never share an active connection between requests.
+        self._managed_wa_idle: LifoQueue[tuple[int, sqlite3.Connection]] = LifoQueue(maxsize=4)
+        self._managed_resolution_lock = threading.Lock()
+        self._managed_resolution: tuple[int, ManagedContactResolution] | None = None
         self.indexing_state = indexing_state
         self.indexing_lock = indexing_lock
         self.bulk_index_state = bulk_index_state
@@ -211,23 +249,122 @@ class ViewerContext:
         self.allowed_media_roots: list[Path] = _discover_allowed_media_roots(output_root)
 
     def get_wa(self) -> sqlite3.Connection | None:
-        """Return thread-local SQLite connection to the WhatsApp source DB with ancillary attaches."""
+        """Return the request's managed lease or the thread-local source connection."""
         if self.source_type is None:
             return None
         conn = getattr(self.wa_local, "conn", None)
+        if self.caps.managed_android:
+            from flask import has_request_context, request
+
+            # A route may still be using the connection it obtained earlier in this
+            # request when a contacts-only transaction commits on another connection.
+            if has_request_context() and "wab.managed_wa" in request.environ:
+                return request.environ["wab.managed_wa"]
+            if has_request_context():
+                revision, conn = self._checkout_managed_wa()
+                request.environ["wab.managed_wa"] = conn
+                request.environ["wab.managed_wa_revision"] = revision
+                return conn
+            revision = contact_revision(self.archive_conn)
+            if conn is not None and getattr(self.wa_local, "contacts_revision", None) != revision:
+                conn.close()
+                self.wa_local.conn = conn = None
+                self.android_contact_chats_cache = None
+            self.wa_local.contacts_revision = revision
         if conn is None:
-            conn = sqlite3.connect(self.wa_db_path, check_same_thread=False)
+            if self.caps.managed_android:
+                with self._managed_resolution_lock:
+                    conn = self._open_wa(self.wa_local.contacts_revision)
+            else:
+                conn = self._open_wa()
+            self.wa_local.conn = conn
+        return conn
+
+    def _open_wa(self, revision: int | None = None) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.wa_db_path, check_same_thread=False)
+        try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 5000")
             conn.execute("PRAGMA cache_size = -32000")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("ATTACH DATABASE ? AS arch", (str(self.archive_db_path),))
             if self.source_type == "android":
-                _ensure_jid_map_resolved(conn, self.archive_conn)
+                resolution = None
+                if self.caps.managed_android and revision is not None:
+                    # The caller holds the initialization lock.
+                    if self._managed_resolution is None or self._managed_resolution[0] != revision:
+                        self._managed_resolution = (
+                            revision,
+                            resolve_managed_contacts(conn, self.archive_conn),
+                        )
+                    resolution = self._managed_resolution[1]
+                _ensure_jid_map_resolved(
+                    conn,
+                    self.archive_conn,
+                    managed=self.caps.managed_android,
+                    managed_resolution=resolution,
+                )
             if self.source_type == "ios":
                 self._init_ios_connection(conn)
-            self.wa_local.conn = conn
+        except BaseException:
+            conn.close()
+            raise
         return conn
+
+    def _take_idle_managed_wa(self, revision: int) -> sqlite3.Connection | None:
+        while True:
+            try:
+                old_revision, conn = self._managed_wa_idle.get_nowait()
+            except Empty:
+                return None
+            if old_revision == revision:
+                return conn
+            conn.close()
+            self.android_contact_chats_cache = None
+
+    def _checkout_managed_wa(self) -> tuple[int, sqlite3.Connection]:
+        revision = contact_revision(self.archive_conn)
+        if (conn := self._take_idle_managed_wa(revision)) is not None:
+            return revision, conn
+        # Bulk inserts acquire the GIL for each row; parallel cold builds can
+        # dramatically slow all requests. Serialize only initialization, not
+        # active queries. Another worker may return a usable idle connection
+        # while we wait, so check again before building redundant TEMP tables.
+        with self._managed_resolution_lock:
+            while True:
+                revision = contact_revision(self.archive_conn)
+                if (conn := self._take_idle_managed_wa(revision)) is not None:
+                    return revision, conn
+                conn = self._open_wa(revision)
+                try:
+                    conn.commit()
+                    current_revision = contact_revision(self.archive_conn)
+                except BaseException:
+                    conn.close()
+                    raise
+                if current_revision == revision:
+                    return revision, conn
+                # A concurrent contacts-only transaction must not seed a
+                # stale idle lease. Existing requests keep their own snapshot.
+                conn.close()
+                self.android_contact_chats_cache = None
+
+    def release_managed_wa(self, exc: BaseException | None) -> None:
+        """Return an exclusively leased request connection to this app's idle pool."""
+        from flask import request
+
+        conn = request.environ.pop("wab.managed_wa", None)
+        if conn is None:
+            return
+        revision = request.environ.pop("wab.managed_wa_revision")
+        try:
+            if exc is None:
+                conn.commit()
+                self._managed_wa_idle.put_nowait((revision, conn))
+                return
+        except (sqlite3.Error, Full):
+            pass
+        conn.close()
 
     def _init_ios_connection(self, conn: sqlite3.Connection) -> None:
         """Attach ancillary iOS databases and populate the temporary contact resolution table."""
@@ -668,6 +805,8 @@ class ViewerContext:
             conn.execute("PRAGMA cache_size = -32000")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA mmap_size = 268435456")
+            if self.caps.managed_android:
+                use_retained_routes(conn, get_cache_db_path(self.output_root))
             self.wa_local.pres_conn = conn
         return conn
 

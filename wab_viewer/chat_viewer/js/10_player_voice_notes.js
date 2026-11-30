@@ -136,10 +136,11 @@ function getSharedAudioContext() {
     const audio = document.createElement('audio');
     audio.preload = 'metadata';
     if (hasAudioFile) {
-      audio.src = MEDIA + msg.archive_path;
+      audio.src = mediaUrl(msg.archive_path);
     }
 
-    let savedRate = parseFloat(sessionStorage.getItem('wa_voice_playback_rate') || '1') || 1;
+    const voiceRateKey = document.getElementById('archive-switcher') ? BASE_PATH + ':wa_voice_playback_rate' : 'wa_voice_playback_rate';
+    let savedRate = parseFloat(sessionStorage.getItem(voiceRateKey) || '1') || 1;
     if (![1, 1.2, 1.5, 2].includes(savedRate)) savedRate = 1;
     audio.playbackRate = savedRate;
 
@@ -214,7 +215,7 @@ function getSharedAudioContext() {
     if (Array.isArray(precomputedWave) && precomputedWave.length > 0) {
       applyWaveformHeights(precomputedWave);
     } else if (hasAudioFile) {
-      const srcUrl = MEDIA + msg.archive_path;
+      const srcUrl = mediaUrl(msg.archive_path);
       if (waveformCache.has(srcUrl)) {
         applyWaveformHeights(waveformCache.get(srcUrl));
       } else {
@@ -410,7 +411,7 @@ function getSharedAudioContext() {
       const current = savedRate;
       const nextRate = current === 1 ? 1.2 : (current === 1.2 ? 1.5 : (current === 1.5 ? 2 : 1));
       savedRate = nextRate;
-      sessionStorage.setItem('wa_voice_playback_rate', String(nextRate));
+      sessionStorage.setItem(voiceRateKey, String(nextRate));
       audio.playbackRate = nextRate;
       speedPill.textContent = `${nextRate}x`;
       speedPill.setAttribute('aria-label', `Playback speed ${nextRate}x`);

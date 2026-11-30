@@ -1,5 +1,6 @@
 INTERNAL-CHANGELOG.md
 .test_artifacts/
+.local-checkpoints/
 dist/
 build/
 *.egg-info/

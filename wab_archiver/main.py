@@ -32,6 +32,7 @@ from . import (
     android_handler,
     archive_db,
     backup_reader,
+    capture,
     increment_merger,
     ios_handler,
     preservation,
@@ -656,12 +657,23 @@ def _route_contact(
     return dest_dir, filename
 
 
+def _route_managed(chat_paths, chat_row_id, chat_subject, sender, from_me, filename, year):
+    """Use the account's assigned folder and captured sender when proposing a new path."""
+    container, folder = chat_paths.folder(chat_row_id, chat_subject)
+    directory = os.path.join(chat_paths.target, container, folder, year)
+    if container == "Groups":
+        author = chat_paths.sender_label(sender, from_me)
+        return directory, append_sender_to_filename(filename, author)
+    return os.path.join(directory, "Sent" if from_me else "Received"), filename
+
+
 class CopyResult(tuple):
     """3-tuple preserving (copied, skipped, warnings) contract with extra is_hardlink attribute."""
 
-    def __new__(cls, copied: int, skipped: int, warnings: int, is_hardlink: int):
+    def __new__(cls, copied: int, skipped: int, warnings: int, is_hardlink: int, path=None):
         instance = super().__new__(cls, (copied, skipped, warnings))
         instance.is_hardlink = is_hardlink
+        instance.path = path
         return instance
 
 
@@ -680,6 +692,8 @@ def _copy_or_skip(
     exif_timestamps: bool = False,
     tz=None,
     archived_file_set: set[tuple[str, str, bytes]] | None = None,
+    *,
+    publish_copy=None,
 ) -> tuple[int, int, int]:
     """
     Copy or hardlink src to dest, handling dry-run, dedup, and collision.
@@ -724,7 +738,8 @@ def _copy_or_skip(
         if archived_file_set is not None and (file_path, rel, src_hash) in archived_file_set:
             resolved = None
         elif (
-            cursor is not None
+            publish_copy is None
+            and cursor is not None
             and cursor.execute(
                 "SELECT 1 FROM archive_copies ac JOIN files f ON f.original_path = ac.original_path "
                 "WHERE ac.original_path = ? AND ac.archive_path = ? AND f.md5 = ?",
@@ -750,12 +765,13 @@ def _copy_or_skip(
                 )
             if src_hash not in hash_to_canonical:
                 hash_to_canonical[src_hash] = dest_path
-            return CopyResult(0, 1, 0, 0)
+            return CopyResult(0, 1, 0, 0, dest_path)
     else:
         src_hash = None
         resolved = dest_path
 
-    os.makedirs(db.ensure_long_path(dest_dir), exist_ok=True)
+    if publish_copy is None:
+        os.makedirs(db.ensure_long_path(dest_dir), exist_ok=True)
     is_hardlink = 0
 
     lp_resolved = db.ensure_long_path(resolved)
@@ -790,7 +806,7 @@ def _copy_or_skip(
             hash_to_canonical[src_hash] = resolved
     else:
         try:
-            shutil.copy(lp_src, lp_resolved)
+            (publish_copy or shutil.copy)(lp_src, lp_resolved)
             logger.debug(f"COPIED: {src} -> {resolved}")
         except Exception as e:
             logger.error(f"ERROR copying {src} -> {resolved}: {e}")
@@ -805,7 +821,7 @@ def _copy_or_skip(
             logger.debug(f"Could not write EXIF timestamp on {resolved}: {e}")
             exif_stamped_val = 0
 
-    if timestamp is not None:
+    if publish_copy is None and timestamp is not None:
         try:
             set_file_times(resolved, timestamp)
         except OSError as e:
@@ -825,7 +841,7 @@ def _copy_or_skip(
             archive_db.mark_metadata_stamped(cursor, rel, exif_stamped_val)
         if archived_file_set is not None:
             archived_file_set.add((file_path, rel, src_hash))
-    return CopyResult(1, 0, 0, is_hardlink)
+    return CopyResult(1, 0, 0, is_hardlink, resolved)
 
 
 def process_rows(
@@ -845,6 +861,7 @@ def process_rows(
     hash_to_canonical: dict[bytes, str],
     exif_timestamps: bool = False,
     archived_file_set: set[tuple[str, str, bytes]] | None = None,
+    offline_media=None,
 ):
     stats = {
         "copied": 0,
@@ -878,9 +895,17 @@ def process_rows(
             message_url,
             media_name,
         ) = row[:10]
+        if offline_media is not None and msg_id is None:
+            # Some native media rows survive deletion of their owning message.
+            # They cannot identify an attachment in this account.
+            offline_media.orphan_media_rows += 1
+            continue
         thumb_path = row[10] if len(row) > 10 else None
         is_group = chat_subject is not None
         filename = media_name if media_name else (os.path.basename(file_path) if file_path else "")
+
+        if offline_media is not None and filename:
+            filename = sanitize_filename(filename)
 
         if not filename and thumb_path:
             base_thumb = os.path.splitext(os.path.basename(thumb_path))[0]
@@ -895,9 +920,23 @@ def process_rows(
             )
             filename = f"MEDIA-{ts_label}-{msg_id}{ext}"
 
-        year = get_year(timestamp, tz) if timestamp else "Unknown"
+        year = (
+            get_year(timestamp, UTC if offline_media is not None else tz)
+            if timestamp
+            else "Unknown"
+        )
 
-        if is_group:
+        if offline_media is not None:
+            dest_dir, dest_filename = _route_managed(
+                offline_media.chat_paths,
+                chat_row_id,
+                chat_subject,
+                sender,
+                key_from_me,
+                filename,
+                year,
+            )
+        elif is_group:
             dest_dir, dest_filename = _route_group(
                 chat_row_id,
                 chat_subject,
@@ -963,7 +1002,9 @@ def process_rows(
                     return True
             return False
 
-        if not file_path:
+        item = offline_media.attachment(msg_id, row[11], row[12]) if offline_media else None
+        mac = offline_media.mac_files.get(item) if offline_media else None
+        if not file_path and not mac:
             logger.debug(f"SKIP (no file_path): message_id={msg_id}")
             _extract_thumb_if_missing()
             missing_rows.append(
@@ -994,7 +1035,7 @@ def process_rows(
             )
             continue
 
-        src = media_resolver(file_path)
+        src = offline_media.resolve(item) if offline_media else media_resolver(file_path)
 
         if src is None or not os.path.isfile(src):
             thumb_found = _extract_thumb_if_missing()
@@ -1027,6 +1068,8 @@ def process_rows(
                     tz=tz,
                 )
             )
+            if offline_media is not None:
+                offline_media.record_missing(item, missing_rows[-1])
             stats["missing"] += 1
             progress.update(
                 i,
@@ -1038,7 +1081,7 @@ def process_rows(
             )
             continue
 
-        if timestamp is None:
+        if timestamp is None and not mac:
             logger.warning(f"SKIP (no timestamp): message_id={msg_id}, file={file_path}")
             missing_rows.append(
                 _build_missing_row(
@@ -1057,6 +1100,8 @@ def process_rows(
                     tz=tz,
                 )
             )
+            if offline_media is not None:
+                offline_media.record_missing(item, missing_rows[-1], "The message has no timestamp")
             stats["missing"] += 1
             progress.update(
                 i,
@@ -1070,22 +1115,30 @@ def process_rows(
 
         dest_path = os.path.join(dest_dir, dest_filename)
         dest_existed_before = dest_path not in written_dest_paths and os.path.exists(dest_path)
-        res = _copy_or_skip(
-            src,
-            dest_path,
-            dest_dir,
-            file_path,
-            timestamp,
-            output_root,
-            dry_run,
-            logger,
-            cursor,
-            link_duplicates,
-            hash_to_canonical,
-            exif_timestamps,
-            tz,
-            archived_file_set,
-        )
+        if offline_media is not None:
+            try:
+                res = offline_media.copy_attachment(src, dest_path, item, timestamp, cursor, logger)
+            except OSError as exc:
+                logger.error(f"ERROR copying {src} -> {dest_path}: {exc}")
+                offline_media.copy_error(item, exc)
+                res = CopyResult(0, 0, 1, 0)
+        else:
+            res = _copy_or_skip(
+                src,
+                dest_path,
+                dest_dir,
+                file_path,
+                timestamp,
+                output_root,
+                dry_run,
+                logger,
+                cursor,
+                link_duplicates,
+                hash_to_canonical,
+                exif_timestamps,
+                tz,
+                archived_file_set,
+            )
         copied, skipped, warnings = res
         stats["copied"] += copied
         stats["skipped"] += skipped
@@ -1144,6 +1197,7 @@ def process_vcard_rows(
     dry_run: bool,
     conn: sqlite3.Connection | None,
     tz,
+    offline_media=None,
 ) -> tuple[dict, dict, dict]:
     """
     Extract vCard contacts to .vcf files in the archive output folder as regular media.
@@ -1199,9 +1253,19 @@ def process_vcard_rows(
         disp_name = db.resolve_vcard_display_name(contact_name, vcard_text)
         filename = db.sanitize_filename(disp_name) + ".vcf"
 
-        year = get_year(timestamp_ms, tz)
+        year = get_year(timestamp_ms, UTC if offline_media is not None else tz)
 
-        if is_group:
+        if offline_media is not None:
+            dest_dir, dest_filename = _route_managed(
+                offline_media.chat_paths,
+                chat_row_id,
+                chat_subject,
+                sender,
+                key_from_me,
+                filename,
+                year,
+            )
+        elif is_group:
             dest_dir, dest_filename = _route_group(
                 chat_row_id,
                 chat_subject,
@@ -1231,6 +1295,16 @@ def process_vcard_rows(
         vcard_hash = hashing.bytes_md5(vcard_bytes)
         vcard_size = len(vcard_bytes)
         virtual_orig_path = f"vcard:{msg_id}"
+        if offline_media is not None:
+            card = offline_media.attachment(msg_id, "vcard", 0)
+            dest_path, already_saved = offline_media.card_destination(card, dest_path, vcard_hash)
+            if already_saved:
+                stats["skipped"] += 1
+                stats["skipped_preexisting"] += 1
+                progress.update(i, {"Copied": stats["copied"], "Skipped": stats["skipped"]})
+                continue
+            dest_dir = os.path.dirname(dest_path)
+            offline_media.check_variants(dest_path)
         if os.path.exists(dest_path):
             dest_path = find_identical_variant(dest_path, vcard_hash) or dest_path
 
@@ -1254,6 +1328,8 @@ def process_vcard_rows(
             resolved = resolve_unique_vcard_dest(dest_path, vcard_hash, logger)
             if resolved is None:
                 if cursor is not None:
+                    if offline_media is not None:
+                        offline_media.remember_card(card, dest_path, vcard_hash)
                     rel = os.path.relpath(dest_path, output_root).replace(os.sep, "/")
                     archive_db.record_file_archived(
                         cursor, virtual_orig_path, vcard_hash, rel, vcard_size, 0, timestamp_ms
@@ -1269,24 +1345,31 @@ def process_vcard_rows(
         else:
             resolved = dest_path
 
-        os.makedirs(dest_dir, exist_ok=True)
         try:
-            with open(resolved, "wb") as f:
-                f.write(vcard_bytes)
+            if offline_media is None:
+                os.makedirs(dest_dir, exist_ok=True)
+                with open(resolved, "wb") as f:
+                    f.write(vcard_bytes)
+            else:
+                offline_media.write_card(resolved, vcard_bytes, timestamp_ms)
         except OSError as e:
             logger.error(f"ERROR writing vCard {resolved}: {e}")
+            if offline_media is not None:
+                offline_media.record_gap(card, "copy_error", str(e))
             stats["warnings"] += 1
             progress.update(i, {"Copied": stats["copied"], "Skipped": stats["skipped"]})
             continue
         written_dest_paths.add(resolved)
 
-        if timestamp_ms is not None:
+        if offline_media is None and timestamp_ms is not None:
             try:
                 set_file_times(resolved, timestamp_ms)
             except OSError as e:
                 logger.debug(f"Could not set timestamps on {resolved}: {e}")
 
         logger.debug(f"SAVED VCARD: {resolved}")
+        if offline_media is not None:
+            offline_media.remember_card(card, resolved, vcard_hash)
         if cursor is not None:
             rel = os.path.relpath(resolved, output_root).replace(os.sep, "/")
             archive_db.record_file_archived(
@@ -1950,7 +2033,23 @@ def _generate_config(script_dir: str):
 # Entry point
 # ---------------------------------------------------------------------------
 
-_KNOWN_COMMANDS = frozenset({"archive", "restore", "config", "update-metadata"})
+_KNOWN_COMMANDS = frozenset(
+    {
+        "archive",
+        "restore",
+        "config",
+        "update-metadata",
+        "update",
+        "capture",
+        "import",
+        "replay",
+        "refresh-contacts",
+        "recover-media",
+        "capture-avatars",
+        "refresh-avatars",
+        "check-ios-backup",
+    }
+)
 
 
 def _inject_default_archive_command():
@@ -1979,9 +2078,20 @@ def parse_args() -> argparse.Namespace:
             _config_path = sys.argv[_i + 1]
             break
 
-    # Auto-detect config.toml (skip for the 'config' subcommand).
-    _is_config_cmd = len(sys.argv) > 1 and sys.argv[1] == "config"
-    if _config_path is None and not _is_config_cmd:
+    # Capture and import take their source and destination directly from the command.
+    _skip_config_detect = len(sys.argv) > 1 and sys.argv[1] in (
+        "config",
+        "update",
+        "capture",
+        "import",
+        "replay",
+        "refresh-contacts",
+        "recover-media",
+        "capture-avatars",
+        "refresh-avatars",
+        "check-ios-backup",
+    )
+    if _config_path is None and not _skip_config_detect:
         _candidates = []
         for d in dict.fromkeys([_script_dir, _cwd]):
             p = os.path.join(d, "config.toml")
@@ -2334,6 +2444,234 @@ def parse_args() -> argparse.Namespace:
     }
     update_meta_p.set_defaults(**_update_meta_config)
 
+    # --- capture ---
+    capture_p = subs.add_parser(
+        "capture",
+        help="Save an Android device's backup databases, contacts and media locally.",
+        description=(
+            "Copy every accessible WhatsApp backup database and the available contacts of "
+            "the connected Android device into <root>/sources/<device>/snapshots/<UTC time>/, "
+            "and add new media to <root>/sources/<device>/media/. "
+            "No key or archive is needed; files on the phone are not changed."
+        ),
+    )
+    capture_p.add_argument(
+        "--root",
+        required=True,
+        metavar="PATH",
+        help="Existing archive collection folder (snapshots go to <root>/sources/<device>/).",
+    )
+    capture_p.add_argument(
+        "--device",
+        required=True,
+        metavar="LABEL",
+        help="Confirmed device label; the folder name under sources/ for this phone.",
+    )
+    capture_p.add_argument(
+        "--verify-media",
+        action="store_true",
+        default=False,
+        help=(
+            "Verify the content of all media (rehash local copies and compare every device "
+            "file by digest) instead of the fast metadata comparison. Slow."
+        ),
+    )
+    capture_p.add_argument(
+        "-v",
+        "--debug",
+        "--verbose",
+        action="store_true",
+        dest="debug",
+        default=False,
+        help="Enable debug logging in the run log (default: false, INFO level).",
+    )
+
+    from . import routine_update
+
+    routine_update.add_parser(subs)
+    import_p = subs.add_parser(
+        "import",
+        help="Build or update one account archive from a saved Android snapshot.",
+        description=(
+            "List saved full backups or import one into its phone-number archive offline. "
+            "A terminal can preview a new database and ask for its owner's number. "
+            "Close Viewer before updating an archive."
+        ),
+    )
+    import_p.add_argument(
+        "--root", required=True, metavar="PATH", help="Archive collection folder."
+    )
+    import_p.add_argument("--device", required=True, metavar="LABEL", help="Captured device label.")
+    import_p.add_argument("--snapshot", required=True, metavar="ID", help="Saved snapshot folder.")
+    import_p.add_argument(
+        "--base",
+        metavar="PATH",
+        help="Exact snapshot-relative database path. Omit to list choices.",
+    )
+    import_p.add_argument(
+        "--account",
+        metavar="PHONE",
+        help="Owner's international phone number (+country code and digits). "
+        "Omit for a terminal prompt or to reuse this database's confirmed account.",
+    )
+    import_p.add_argument(
+        "--key-file", metavar="PATH", help="Local key file for the selected base."
+    )
+    import_p.add_argument(
+        "--media-root",
+        action="append",
+        dest="media_roots",
+        metavar="ID",
+        help="Confirmed captured media root. Repeat for additional roots.",
+    )
+    increment_choice = import_p.add_mutually_exclusive_group()
+    increment_choice.add_argument(
+        "--increment",
+        action="append",
+        dest="increments",
+        metavar="PATH",
+        help="Confirm an exact saved increment for this base and account. Repeat for each file.",
+    )
+    increment_choice.add_argument(
+        "--no-increments",
+        action="store_true",
+        help="Confirm a base-only import when the snapshot contains candidate increments.",
+    )
+    import_p.add_argument(
+        "--increment-key",
+        nargs=2,
+        action="append",
+        metavar=("INCREMENT", "KEY_FILE"),
+        help="Supply a local key file for a selected increment. Repeat for separate keys.",
+    )
+    import_p.add_argument(
+        "--confirm-next",
+        action="store_true",
+        help="Confirm this new base follows the current selection for this account.",
+    )
+    import_p.add_argument(
+        "-v",
+        "--verbose",
+        "--debug",
+        action="store_true",
+        dest="debug",
+        help="Enable debug logging in the import run log.",
+    )
+
+    replay_p = subs.add_parser(
+        "replay",
+        help="Rebuild a Viewer archive offline from successful account imports.",
+    )
+    replay_p.add_argument("--root", required=True, metavar="PATH", help="Source collection folder.")
+    replay_p.add_argument("--device", required=True, metavar="LABEL", help="Captured device label.")
+    replay_p.add_argument(
+        "--account",
+        required=True,
+        metavar="ACCOUNT",
+        help="Confirmed account number as stored, or an existing legacy account folder.",
+    )
+    replay_p.add_argument(
+        "--output", required=True, metavar="PATH", help="Fresh Viewer archive directory."
+    )
+    replay_p.add_argument(
+        "--receipt",
+        action="append",
+        dest="receipts",
+        metavar="RUN",
+        help="Successful import run ID, in original order. Defaults to the account's recorded history.",
+    )
+    replay_p.add_argument(
+        "-v",
+        "--verbose",
+        "--debug",
+        action="store_true",
+        dest="debug",
+        help="Enable debug logging.",
+    )
+
+    refresh_p = subs.add_parser(
+        "refresh-contacts",
+        help="Update a managed account's display names from saved device contacts.",
+    )
+    refresh_p.add_argument(
+        "--root", required=True, metavar="PATH", help="Archive collection folder."
+    )
+    refresh_p.add_argument(
+        "--device", required=True, metavar="LABEL", help="Captured device label."
+    )
+    refresh_p.add_argument(
+        "--account", required=True, metavar="ACCOUNT", help="Existing account folder."
+    )
+
+    avatar_capture = subs.add_parser(
+        "capture-avatars", help="Save a timestamped package of confirmed local avatar images."
+    )
+    avatar_refresh = subs.add_parser(
+        "refresh-avatars", help="Apply saved avatars to an existing managed account."
+    )
+    for command in (avatar_capture, avatar_refresh):
+        command.add_argument("--root", required=True, metavar="PATH", help="Archive collection.")
+        command.add_argument("--device", required=True, metavar="LABEL", help="Android device.")
+        command.add_argument("--account", required=True, help="Confirmed account phone number.")
+    avatar_capture.add_argument("--mac-device", default="mac", help="Source device label.")
+    avatar_capture.add_argument("--profile-dir", required=True, help="Local avatar image folder.")
+    avatar_source = avatar_capture.add_mutually_exclusive_group(required=True)
+    avatar_source.add_argument("--chat-database", help="Native Mac ChatStorage.sqlite.")
+    avatar_source.add_argument("--avatar-map", help="Explicit JID and relative file TSV.")
+    avatar_capture.add_argument(
+        "--confirmed-owner",
+        metavar="PHONE",
+        help="Explicitly attest native source ownership if its own account identity is unavailable.",
+    )
+    avatar_refresh.add_argument(
+        "--archive", metavar="PATH", help="Standalone managed archive for this device and account."
+    )
+
+    recovery_p = subs.add_parser(
+        "recover-media", help="Match local Mac files to an account's missing attachments."
+    )
+    recovery_p.add_argument(
+        "--root", required=True, metavar="PATH", help="Archive collection folder."
+    )
+    recovery_p.add_argument(
+        "--device", required=True, metavar="LABEL", help="Captured Android device."
+    )
+    recovery_p.add_argument(
+        "--account", required=True, help="Managed account that owns the missing report."
+    )
+    recovery_p.add_argument(
+        "--report", required=True, metavar="CSV", help="Missing media CSV from a managed import."
+    )
+    recovery_p.add_argument(
+        "--source",
+        required=True,
+        action="append",
+        metavar="DIR",
+        help="Local source directory to search (repeatable).",
+    )
+    recovery_p.add_argument(
+        "--mac-device",
+        default="mac",
+        metavar="LABEL",
+        help="Mac source label in the collection (default: mac).",
+    )
+    recovery_p.add_argument(
+        "--attachment-map",
+        metavar="TSV",
+        help="Saved candidate mappings or explicit attachment choices to verify.",
+    )
+
+    ios_check = subs.add_parser(
+        "check-ios-backup",
+        help="Check a selected local iPhone backup without creating an archive (beta).",
+    )
+    ios_check.add_argument(
+        "--ios-backup", required=True, metavar="PATH", help="Completed backup directory."
+    )
+    ios_check.add_argument(
+        "--business", action="store_true", help="Check WhatsApp Business instead of WhatsApp."
+    )
+
     # --- config ---
     config_p = subs.add_parser("config", help="Manage configuration.")
     config_p.add_argument(
@@ -2350,6 +2688,28 @@ def parse_args() -> argparse.Namespace:
     if args.command == "config":
         _generate_config(_script_dir)
         return args  # _generate_config calls sys.exit(0); unreachable
+
+    if args.command == "import":
+        keys = dict(args.increment_key or [])
+        if len(keys) != len(args.increment_key or []):
+            import_p.error("Supply one --increment-key per increment path")
+        if args.no_increments and keys:
+            import_p.error("--increment-key cannot be used with --no-increments")
+        if args.base is None and (args.increments or keys):
+            import_p.error("--base is required when selecting increments or their keys")
+        args.increment_keys = keys
+        return args
+    if args.command in (
+        "update",
+        "capture",
+        "replay",
+        "refresh-contacts",
+        "recover-media",
+        "capture-avatars",
+        "refresh-avatars",
+        "check-ios-backup",
+    ):
+        return args
 
     if args.command == "restore":
         if not args.output:
@@ -2931,7 +3291,9 @@ def check_dependencies(args: argparse.Namespace, logger: logging.Logger):
         raise SystemExit(1)
 
 
-def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
+def run_forward_mode(
+    args: argparse.Namespace, logger: logging.Logger, *, offline_media=None, report_dir=None
+):
     """Execute a full forward archival run."""
     check_dependencies(args, logger)
 
@@ -2967,7 +3329,14 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
             f"({(args.limit // 2) * 2} max total rows)."
         )
 
-    platform, media_resolver, ios_contacts_path, contacts = _prepare_input(args, since_ms, logger)
+    if offline_media is None:
+        platform, media_resolver, ios_contacts_path, contacts = _prepare_input(
+            args, since_ms, logger
+        )
+    else:
+        platform, media_resolver, ios_contacts_path = "android", offline_media, None
+        contacts = {}
+    report_dir = report_dir or args.output
 
     logger.info(f"Connecting to: {args.msgstore}")
     if not os.path.isfile(args.msgstore):
@@ -3003,6 +3372,7 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
                             archive_db_path,
                             platform or "android",
                             logger,
+                            managed=offline_media is not None,
                         )
                     except (Exception, KeyboardInterrupt) as e:
                         logger.error(
@@ -3089,18 +3459,23 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
 
             else:
                 android_handler.validate_schema(cursor, logger)
-                android_handler.validate_wa_root(args.wa_roots, logger)
+                if offline_media is None:
+                    android_handler.validate_wa_root(args.wa_roots, logger)
                 number_map = android_handler.build_number_map(cursor, logger)
 
                 hd_dedup = android_handler._check_hd_association(cursor, logger)
-                query = android_handler.build_query(args.limit, since_ms, hd_dedup)
+                query = android_handler.build_query(
+                    args.limit, since_ms, hd_dedup, attachment_ids=offline_media is not None
+                )
                 vcard_query = (
                     android_handler.build_vcard_query(args.limit, since_ms)
                     if android_handler.has_vcard_support(cursor)
                     else None
                 )
                 if android_handler.has_extended_media_support(cursor):
-                    ext_query = android_handler.build_extended_media_query(args.limit, since_ms)
+                    ext_query = android_handler.build_extended_media_query(
+                        args.limit, since_ms, attachment_ids=offline_media is not None
+                    )
                     query = f"SELECT * FROM ({query}) UNION ALL SELECT * FROM ({ext_query})"
                 group_subjects = dict(
                     cursor.execute(android_handler.build_group_subjects_query()).fetchall()
@@ -3129,39 +3504,51 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
         archive_conn = archive_db.open_archive_db(args.output)
         try:
             archive_db.check_db_health(archive_conn, logger)
+            if offline_media is not None:
+                from .offline_contacts import update_display_names
+
+                update_display_names(archive_conn, offline_media.device_dir, args.msgstore)
             folder_index = archive_db.load_contacts_from_db(archive_conn)
+            if offline_media is not None:
+                contacts = {number: name for number, (_, name) in folder_index.items() if name}
             logger.info(f"Contact index loaded: {len(folder_index)} known contact(s).")
 
             group_index = archive_db.load_groups_from_db(archive_conn)
             logger.info(f"Group index loaded: {len(group_index)} known group(s).")
 
-            folder_index = archive_db.sync_folder_names(
-                contacts,
-                number_map,
-                args.output,
-                folder_index,
-                logger,
-                conn=archive_conn if not args.dry_run else None,
-                dry_run=args.dry_run,
-            )
+            if offline_media is not None:
+                offline_media.use_index(archive_conn)
+                offline_media.chat_paths.bind(
+                    archive_conn, contacts, number_map, folder_index, group_index
+                )
+            else:
+                folder_index = archive_db.sync_folder_names(
+                    contacts,
+                    number_map,
+                    args.output,
+                    folder_index,
+                    logger,
+                    conn=archive_conn if not args.dry_run else None,
+                    dry_run=args.dry_run,
+                )
 
-            group_index = archive_db.sync_group_names(
-                group_subjects,
-                args.output,
-                group_index,
-                logger,
-                conn=archive_conn if not args.dry_run else None,
-                dry_run=args.dry_run,
-            )
+                group_index = archive_db.sync_group_names(
+                    group_subjects,
+                    args.output,
+                    group_index,
+                    logger,
+                    conn=archive_conn if not args.dry_run else None,
+                    dry_run=args.dry_run,
+                )
 
-            report_path = os.path.join(args.output, "missing_media_report.csv")
+            report_path = os.path.join(report_dir, "missing_media_report.csv")
 
             link_duplicates = bool(getattr(args, "link_duplicates", False))
             if link_duplicates:
                 if not probe_hardlink_support(args.output, logger):
                     link_duplicates = False
 
-            if archive_conn is not None:
+            if archive_conn is not None and offline_media is None:
                 hash_to_canonical = archive_db.load_canonical_copies(archive_conn, args.output)
                 archived_file_set = archive_db.load_archived_file_set(archive_conn)
             else:
@@ -3170,9 +3557,15 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
 
             logger.info("Executing query...")
             cursor.execute(query)
+            extra_attachments = offline_media.extra_rows() if offline_media else []
+            rows = (
+                offline_media.process_order(cursor, query, extra_attachments)
+                if offline_media
+                else cursor
+            )
             stats, updated_index, updated_group_index, missing_rows = process_rows(
-                cursor,
-                total_rows,
+                rows,
+                total_rows + len(extra_attachments),
                 contacts,
                 number_map,
                 folder_index,
@@ -3187,6 +3580,7 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
                 hash_to_canonical=hash_to_canonical,
                 exif_timestamps=bool(getattr(args, "exif_timestamps", False)),
                 archived_file_set=archived_file_set,
+                offline_media=offline_media,
             )
 
             if vcard_query:
@@ -3204,6 +3598,7 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
                         args.dry_run,
                         conn=archive_conn if not args.dry_run else None,
                         tz=tz,
+                        offline_media=offline_media,
                     )
                     stats["copied"] = stats.get("copied", 0) + v_stats.get("copied", 0)
                     stats["skipped"] = stats.get("skipped", 0) + v_stats.get("skipped", 0)
@@ -3237,6 +3632,9 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
                         f"{link_thumb_stats['missing']} missing in backup source."
                     )
 
+            if offline_media is not None:
+                offline_media.check_unresolved_mappings()
+
             if not args.dry_run:
                 archive_conn.commit()
                 archive_db.save_contacts_to_db(archive_conn, updated_index)
@@ -3248,19 +3646,20 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
                     f"{len(updated_group_index)} group(s)."
                 )
 
-            if not args.dry_run:
+            if not args.dry_run and offline_media is None:
                 write_missing_report(report_path, missing_rows, logger)
-            else:
+            elif args.dry_run:
                 logger.debug(
                     f"[DRY RUN] Would write missing media report with "
                     f"{len(missing_rows)} entries to: {report_path}"
                 )
 
-            dup_report_path = os.path.join(args.output, "duplicate_media_report.csv")
-            conflict_report_path = os.path.join(args.output, "source_conflicts_report.csv")
+            dup_report_path = os.path.join(report_dir, "duplicate_media_report.csv")
+            conflict_report_path = os.path.join(report_dir, "source_conflicts_report.csv")
             dup_summary = DuplicateReportSummary(0, 0, [])
             if not args.dry_run:
-                dup_summary = write_duplicate_report(dup_report_path, archive_conn, logger, tz)
+                if offline_media is None:
+                    dup_summary = write_duplicate_report(dup_report_path, archive_conn, logger, tz)
                 if hasattr(media_resolver, "conflict_rows"):
                     write_conflict_report(
                         conflict_report_path, media_resolver.conflict_rows, logger
@@ -3347,6 +3746,21 @@ def run_forward_mode(args: argparse.Namespace, logger: logging.Logger):
             and os.path.isfile(conflict_report_path)
         ):
             logger.info(f"  {'Conflicts report':<20}: {conflict_report_path}")
+    if offline_media is not None:
+        return {
+            "copied": stats["copied"],
+            "copied_bytes": offline_media.copied_bytes,
+            "skipped": stats["skipped"],
+            "missing": stats["missing"],
+            "conflicts": len(offline_media.conflict_rows),
+            "errors": stats["warnings"] + offline_media.unusable_mappings,
+            "preserved_messages": pres_stats.messages,
+            "reports": [
+                str(p)
+                for p in (report_path, conflict_report_path, dup_report_path)
+                if os.path.isfile(p)
+            ],
+        }
 
 
 def main():
@@ -3356,6 +3770,86 @@ def main():
                 with contextlib.suppress(Exception):
                     stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
+    if args.command == "check-ios-backup":
+        from .ios_preflight import run_check_ios_backup
+
+        raise SystemExit(run_check_ios_backup(args.ios_backup, args.business, _get_version()))
+    if args.command in ("capture-avatars", "refresh-avatars"):
+        from .offline_avatars import run_avatar_command
+
+        raise SystemExit(run_avatar_command(args))
+    if args.command == "recover-media":
+        from .offline_mac_media import recover_media
+
+        try:
+            counts = recover_media(
+                args.root,
+                args.device,
+                args.account,
+                args.report,
+                args.source,
+                mac_device=args.mac_device,
+                choices=args.attachment_map,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"Media recovery failed: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(
+            f"Matched {counts['matched']} attachments: {counts['added']} new mappings, "
+            f"{counts['already_saved']} already saved. Unmatched: {counts['unmatched']}."
+        )
+        raise SystemExit(0)
+    if args.command == "refresh-contacts":
+        from .offline_contacts import run_refresh_contacts
+
+        raise SystemExit(run_refresh_contacts(args.root, args.device, args.account))
+    if args.command == "update":
+        from .routine_update import run_update
+
+        raise SystemExit(run_update(args, _get_version()))
+    if args.command == "import":
+        from .offline_import import run_import
+
+        raise SystemExit(
+            run_import(
+                args.root,
+                args.device,
+                args.snapshot,
+                args.base,
+                account=args.account,
+                key_file=args.key_file,
+                media_roots=args.media_roots,
+                confirm_next=args.confirm_next,
+                no_increments=args.no_increments,
+                increments=args.increments,
+                increment_keys=args.increment_keys,
+                debug=args.debug,
+            )
+        )
+    if args.command == "replay":
+        from .offline_replay import run_replay
+
+        raise SystemExit(
+            run_replay(
+                args.root,
+                args.device,
+                args.account,
+                args.output,
+                receipts=args.receipts,
+                debug=args.debug,
+            )
+        )
+    if args.command == "capture":
+        # Independent of account archives: no output folder, log or config of its own.
+        raise SystemExit(
+            capture.run_capture(
+                args.root,
+                args.device,
+                args.debug,
+                tool_version=_get_version(),
+                verify_media=args.verify_media,
+            )
+        )
     os.makedirs(args.output, exist_ok=True)
     log_path = args.log or os.path.join(args.output, "wab-archiver.log")
     debug_enabled = getattr(args, "debug", False)

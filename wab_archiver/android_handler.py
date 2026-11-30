@@ -172,7 +172,9 @@ def build_group_subjects_query() -> str:
     """
 
 
-def build_query(limit: int | None, since_ms: int | None, hd_dedup: bool) -> str:
+def build_query(
+    limit: int | None, since_ms: int | None, hd_dedup: bool, *, attachment_ids=False
+) -> str:
     """
     Build the main media extraction query.
     If limit is provided, it is split evenly between the group chats and
@@ -198,6 +200,11 @@ def build_query(limit: int | None, since_ms: int | None, hd_dedup: bool) -> str:
         else ""
     )
 
+    attachment_columns = (
+        ", NULL AS thumb_path, 'media' AS kind, message_media.rowid AS media_row_id"
+        if attachment_ids
+        else ""
+    )
     return f"""
 SELECT * FROM (
     SELECT * FROM (
@@ -213,7 +220,7 @@ SELECT * FROM (
             message.from_me                     AS key_from_me,
             message_media.message_url           AS message_url,
             CASE WHEN message_media.file_path LIKE 'Media/WhatsApp Documents/%'
-                 THEN message_media.media_name END AS media_name
+                 THEN message_media.media_name END AS media_name{attachment_columns}
         FROM message_media
         LEFT JOIN chat    ON message_media.chat_row_id    = chat._id
         LEFT JOIN message ON message_media.message_row_id = message._id
@@ -249,7 +256,7 @@ SELECT * FROM (
             message.from_me                     AS key_from_me,
             message_media.message_url           AS message_url,
             CASE WHEN message_media.file_path LIKE 'Media/WhatsApp Documents/%'
-                 THEN message_media.media_name END AS media_name
+                 THEN message_media.media_name END AS media_name{attachment_columns}
         FROM message_media
         LEFT JOIN chat    ON message_media.chat_row_id    = chat._id
         LEFT JOIN message ON message_media.message_row_id = message._id
@@ -295,13 +302,20 @@ def has_extended_media_support(cursor: sqlite3.Cursor) -> bool:
     return row is not None
 
 
-def build_extended_media_query(limit: int | None, since_ms: int | None) -> str:
+def build_extended_media_query(
+    limit: int | None, since_ms: int | None, *, attachment_ids=False
+) -> str:
     """
     Build query to extract extended media items mapped via message_media_map.
     """
     block_limit_clause = f"LIMIT {limit // 2}" if limit else ""
     since_clause = f"AND message.timestamp >= {since_ms}" if since_ms else ""
 
+    attachment_columns = (
+        ", NULL AS thumb_path, 'extended' AS kind, emd.row_id AS media_row_id"
+        if attachment_ids
+        else ""
+    )
     return f"""
 SELECT * FROM (
     SELECT * FROM (
@@ -317,7 +331,7 @@ SELECT * FROM (
             message.from_me                     AS key_from_me,
             emd.external_url                    AS message_url,
             CASE WHEN emd.file_path LIKE 'Media/WhatsApp Documents/%'
-                 THEN NULL END                  AS media_name
+                 THEN NULL END                  AS media_name{attachment_columns}
         FROM message_media_map mmm
         JOIN extended_media_data emd ON emd.row_id = mmm.media_row_id
         LEFT JOIN chat    ON mmm.chat_row_id    = chat._id
@@ -353,7 +367,7 @@ SELECT * FROM (
             message.from_me                     AS key_from_me,
             emd.external_url                    AS message_url,
             CASE WHEN emd.file_path LIKE 'Media/WhatsApp Documents/%'
-                 THEN NULL END                  AS media_name
+                 THEN NULL END                  AS media_name{attachment_columns}
         FROM message_media_map mmm
         JOIN extended_media_data emd ON emd.row_id = mmm.media_row_id
         LEFT JOIN chat    ON mmm.chat_row_id    = chat._id
@@ -497,7 +511,164 @@ def _parse_delimited_contact(line: str) -> tuple[str, str] | None:
     return None
 
 
-def load_contacts(file_path: str, logger: logging.Logger) -> dict[str, str]:
+def _is_contact_row(fields: dict[str, str]) -> bool:
+    return bool(fields) and "display_name" in fields and ("data1" in fields or "data4" in fields)
+
+
+def _contact_row_numbers(fields: dict[str, str]) -> tuple[str, list[str]]:
+    """Classify a parsed contacts row as ('wa' | 'phone' | '', [clean phone numbers])."""
+    data1 = fields.get("data1", "").strip()
+    data4 = fields.get("data4", "").strip()
+    mimetype = fields.get("mimetype", "").strip()
+    if data1 in ("NULL", "null"):
+        data1 = ""
+    if data4 in ("NULL", "null"):
+        data4 = ""
+
+    user, separator, domain = data1.partition("@")
+    if "vnd.com.whatsapp" in mimetype or domain in ("s.whatsapp.net", "w4b"):
+        # A numeric LID or unrelated e-mail domain provides no phone-number evidence.
+        if separator and domain not in ("s.whatsapp.net", "w4b"):
+            return "", []
+        clean = _clean_phone_number(user)
+        return "wa", [clean] if clean else []
+    if mimetype == "vnd.android.cursor.item/phone_v2":
+        numbers = []
+        if data4:
+            numbers.append(_clean_phone_number(data4))
+        if data1 and "@" not in data1:
+            numbers.append(_clean_phone_number(data1))
+        return "phone", [n for n in numbers if n]
+    if not mimetype and "@" not in data1:
+        # Legacy projection (display_name:data1); other e-mail addresses are skipped.
+        clean = _clean_phone_number(data1)
+        return "phone", [clean] if clean else []
+    return "", []
+
+
+_CONTACT_FIELDS = ("display_name", "data1", "data4", "mimetype")
+
+
+def _contact_entries(text: str) -> dict[tuple[str, str], dict[str, str]]:
+    """Contacts with a reliable identity, keyed by (kind, first clean number)."""
+    entries: dict[tuple[str, str], dict[str, str]] = {}
+    for line in text.splitlines():
+        fields = _parse_adb_row(line)
+        if not _is_contact_row(fields):
+            delimited = _parse_delimited_contact(line)
+            if not delimited:
+                continue
+            fields = {"display_name": delimited[1], "data1": delimited[0]}
+        kind, numbers = _contact_row_numbers(fields)
+        if numbers:
+            key = (kind, numbers[0])
+            kept = {k: fields[k] for k in _CONTACT_FIELDS if k in fields}
+            entries[key] = _merge_contact_fields(entries.get(key), kept)
+    return entries
+
+
+def meaningful_contact_name(value: object) -> str | None:
+    """Return the contact name when the provider supplied more than a placeholder."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if name.casefold() in {"", "null", "unknown", "unknown contact", "unknown sender"}:
+        return None
+    if _clean_phone_number(name) or re.fullmatch(
+        r"[0-9]+@(?:lid|s\.whatsapp\.net|w4b)", name, re.I
+    ):
+        return None
+    if re.fullmatch(r"[+0-9().\s•∙·*xX-]+", name):
+        if re.search(r"[•∙·*]", name) or (re.search(r"[xX]", name) and re.search(r"[0-9]", name)):
+            return None
+    return name
+
+
+def _is_meaningful_contact_value(field: str, value: str) -> bool:
+    if field == "display_name":
+        return meaningful_contact_name(value) is not None
+    return value.strip().casefold() not in ("", "null")
+
+
+def _merge_contact_fields(known: dict[str, str] | None, new: dict[str, str]) -> dict[str, str]:
+    """Take new values only when meaningful; keep known values otherwise."""
+    merged = dict(known or {})
+    for field, value in new.items():
+        if field not in merged or _is_meaningful_contact_value(field, value):
+            merged[field] = value
+    return merged
+
+
+def _reader_names(rows: list[dict[str, str]], meaningful_only: bool) -> dict[str, tuple[str, int]]:
+    """Resolve a name and source row for each canonical number, preferring WhatsApp rows."""
+    by_kind: dict[str, dict[str, tuple[str, int]]] = {"phone": {}, "wa": {}}
+    for i, row in enumerate(rows):
+        name = row.get("display_name", "").strip()
+        if not name or (meaningful_only and not _is_meaningful_contact_value("display_name", name)):
+            continue
+        kind, numbers = _contact_row_numbers(row)
+        if kind in by_kind and numbers:
+            # A different national dialing alias cannot identify another international number.
+            by_kind[kind][numbers[0]] = (name, i)
+    return {**by_kind["phone"], **by_kind["wa"]}
+
+
+def contact_names_from_text(text: str) -> dict[str, str]:
+    """Read meaningful address-book names by normalized phone number."""
+    rows = list(_contact_entries(text).values())
+    return {number: name for number, (name, _) in _reader_names(rows, meaningful_only=True).items()}
+
+
+def merge_contact_exports(known_text: str, new_text: str) -> tuple[str, dict[str, int]]:
+    """Merge a new valid ADB contacts export into a cumulative address book.
+
+    Contacts are identified exactly as load_contacts reads them: WhatsApp profile
+    or phone entry plus normalized number. New contacts are added; a known
+    contact's value is replaced only by a new meaningful value; contacts and values
+    missing from the new export (deleted, blank or placeholder) are kept. Rows the
+    reader cannot attribute to a number are not carried over.
+
+    The name load_contacts resolves for a number (WhatsApp rows take precedence over
+    phone rows) is then made the latest meaningful one: the new export's, resolved
+    with the reader's precedence but ignoring placeholders, or else the previously
+    known one. The resolving row gets that name, so a WhatsApp placeholder cannot
+    hide a known phone name and an older WhatsApp name cannot hide a newer phone
+    name. Returns (text readable by load_contacts, counts).
+    """
+    known = _contact_entries(known_text)
+    new = _contact_entries(new_text)
+    order = [key for key in known if key not in new] + list(new)
+    rows = [
+        _merge_contact_fields(known.get(key), new[key]) if key in new else dict(known[key])
+        for key in order
+    ]
+
+    known_names = _reader_names(list(known.values()), meaningful_only=True)
+    new_names = _reader_names(list(new.values()), meaningful_only=True)
+    target = {n: name for n, (name, _) in {**known_names, **new_names}.items()}
+    resolved = _reader_names(rows, meaningful_only=False)
+    for number, name in target.items():
+        if number in resolved and resolved[number][0] != name:
+            rows[resolved[number][1]]["display_name"] = name
+
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "retained": 0}
+    for key, row in zip(order, rows, strict=True):
+        if key not in known:
+            counts["added"] += 1
+        elif row != known[key]:
+            counts["updated"] += 1
+        else:
+            counts["unchanged" if key in new else "retained"] += 1
+    lines = [
+        f"Row: {i} " + ", ".join(f"{k}={row[k]}" for k in _CONTACT_FIELDS if k in row)
+        for i, row in enumerate(rows)
+    ]
+    return "".join(line + "\n" for line in lines), counts
+
+
+def load_contacts(
+    file_path: str, logger: logging.Logger, *, legacy_frozen_paths=False
+) -> dict[str, str]:
     """
     Load Android contacts from an ADB-exported contacts file or CSV.
     Returns {phone_number: display_name} — same format as ios_handler.load_ios_contacts.
@@ -516,51 +687,25 @@ def load_contacts(file_path: str, logger: logging.Logger) -> dict[str, str]:
 
     for line in content.splitlines():
         fields = _parse_adb_row(line)
-        if fields and "display_name" in fields and ("data1" in fields or "data4" in fields):
+        if _is_contact_row(fields):
             name = fields["display_name"].strip()
             if not name:
                 continue
-            data1 = fields.get("data1", "").strip()
-            data4 = fields.get("data4", "").strip()
-            mimetype = fields.get("mimetype", "").strip()
-
-            if data1 in ("NULL", "null"):
-                data1 = ""
-            if data4 in ("NULL", "null"):
-                data4 = ""
-
-            is_wa_profile = (
-                "vnd.com.whatsapp" in mimetype or "@s.whatsapp.net" in data1 or "@w4b" in data1
-            )
-            is_phone = mimetype == "vnd.android.cursor.item/phone_v2"
-
-            if is_wa_profile:
-                raw_num = data1.split("@")[0] if "@" in data1 else data1
-                clean = _clean_phone_number(raw_num)
-                if clean:
-                    wa_contacts[clean] = name
-            elif is_phone:
-                if data4:
-                    clean4 = _clean_phone_number(data4)
-                    if clean4:
-                        phone_contacts[clean4] = name
-                if data1 and "@" not in data1:
-                    clean1 = _clean_phone_number(data1)
-                    if clean1:
-                        phone_contacts[clean1] = name
-            elif not mimetype:
-                # Legacy projection (display_name:data1)
-                if "@" in data1:
-                    if "@s.whatsapp.net" in data1 or "@w4b" in data1:
-                        raw_num = data1.split("@")[0]
-                        clean = _clean_phone_number(raw_num)
-                        if clean:
-                            wa_contacts[clean] = name
-                    # Other emails are skipped
-                else:
-                    clean1 = _clean_phone_number(data1)
-                    if clean1:
-                        phone_contacts[clean1] = name
+            # Older managed receipts used the WhatsApp mimetype or a substring to assign
+            # physical paths. Reproduce those names only when rebuilding that selection.
+            data = fields.get("data1", "").strip()
+            if legacy_frozen_paths and (
+                "vnd.com.whatsapp" in fields.get("mimetype", "")
+                or "@s.whatsapp.net" in data
+                or "@w4b" in data
+            ):
+                digits = _clean_phone_number(data.partition("@")[0])
+                kind, numbers = "wa", [digits] if digits else []
+            else:
+                kind, numbers = _contact_row_numbers(fields)
+            target = wa_contacts if kind == "wa" else phone_contacts
+            for number in numbers:
+                target[number] = name
         else:
             delimited = _parse_delimited_contact(line)
             if delimited:

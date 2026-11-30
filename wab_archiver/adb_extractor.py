@@ -3,12 +3,14 @@ import logging
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 
+from . import android_handler
 from .increment_merger import filter_active_increments
 from .progress import ProgressReporter
 
@@ -25,6 +27,25 @@ _WA_BUSINESS_MEDIA_ROOT = (
 )
 _CONTACTS_URI = "content://com.android.contacts/data"
 _CONTACTS_PROJECTION = "display_name:data1:data4:mimetype"
+
+# Shared-storage WhatsApp folders probed by `capture`: (root id, remote folder). Each
+# contains Databases/ and Media/. The legacy roots predate the move to Android/media.
+SOURCE_ROOTS = (
+    ("whatsapp", posixpath.dirname(posixpath.dirname(_MSGSTORE_PATH))),
+    ("whatsapp-business", posixpath.dirname(posixpath.dirname(_MSGSTORE_BUSINESS_PATH))),
+    ("legacy-whatsapp", "/storage/emulated/0/WhatsApp"),
+    ("legacy-whatsapp-business", "/storage/emulated/0/WhatsApp Business"),
+)
+DATABASE_ROOTS = tuple((root_id, f"{path}/Databases") for root_id, path in SOURCE_ROOTS)
+MEDIA_ROOTS = tuple((root_id, f"{path}/Media") for root_id, path in SOURCE_ROOTS)
+_LISTING_END = "WAB_LISTING_END"
+_ROOT_ABSENT = "WAB_ROOT_ABSENT"
+_ROOT_DENIED = "WAB_ROOT_DENIED"
+# Known digests of empty input, used to check that a device digest tool really works.
+_DIGEST_TOOLS = (
+    ("sha256", "sha256sum", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    ("md5", "md5sum", "d41d8cd98f00b204e9800998ecf8427e"),
+)
 
 _TRANSIENT_ERRORS = (
     "error: closed",
@@ -339,7 +360,45 @@ def pull_msgstore_and_increments(
     return local_base, local_increments
 
 
-def pull_contacts(output_dir: str, logger=None) -> str:
+_STDERR_FAILURE = re.compile(r"error|exception|denied|fail", re.IGNORECASE)
+
+
+def _contacts_output_problem(lines: list[str], stderr_lines: list[str] = ()) -> str | None:
+    """Return why a `content query` output is not a valid contacts export, or None.
+
+    The provider can report failures on stdout or stderr with exit status 0; any
+    such report makes the export partial or invalid.
+    """
+    for line in stderr_lines:
+        text = line.strip()
+        if _STDERR_FAILURE.search(text):
+            return f"contacts provider error (stderr): {text[:200]}"
+    rows = 0
+    projection = None
+    for line in lines:
+        text = line.strip()
+        if text.startswith("Row:"):
+            fields = android_handler._parse_adb_row(text)
+            if not android_handler._is_contact_row(fields):
+                return "incomplete contacts provider row"
+            current = fields.keys() & set(_CONTACTS_PROJECTION.split(":"))
+            if projection is not None and current != projection:
+                return "inconsistent contacts provider row projection"
+            projection = current
+            rows += 1
+        elif text and text != "No result found.":
+            return f"contacts provider error: {text[:200]}"
+    if rows == 0:
+        return "no contact rows returned"
+    return None
+
+
+def pull_contacts(output_dir: str, logger=None, strict: bool = False) -> str:
+    """Export device contacts to output_dir/wa_contacts.
+
+    With strict=True, provider errors and empty results raise RuntimeError
+    before anything is written.
+    """
     dest = os.path.join(output_dir, "wa_contacts")
     if logger:
         logger.info("Pulling contacts via ADB...")
@@ -365,7 +424,12 @@ def pull_contacts(output_dir: str, logger=None) -> str:
             )
         raise
 
-    lines = result.stdout.decode(errors="replace").splitlines()
+    lines = result.stdout.decode(errors="strict" if strict else "replace").splitlines()
+    if strict:
+        stderr = result.stderr.decode(errors="replace") if result.stderr else ""
+        problem = _contacts_output_problem(lines, stderr.splitlines())
+        if problem:
+            raise RuntimeError(problem)
     relevant_lines = [
         line
         for line in lines
@@ -418,7 +482,7 @@ def probe_md5_binary(logger) -> str:
     return binary
 
 
-def _run_adb(cmd: list, logger) -> subprocess.CompletedProcess:
+def _run_adb(cmd: list, logger, timeout: float = _ADB_TIMEOUT) -> subprocess.CompletedProcess:
     """Run an ADB command with retries on transient connection errors."""
     last_exc = None
     for attempt in range(_ADB_RETRIES + 1):
@@ -426,7 +490,7 @@ def _run_adb(cmd: list, logger) -> subprocess.CompletedProcess:
             result = subprocess.run(
                 cmd,
                 capture_output=True,
-                timeout=_ADB_TIMEOUT,
+                timeout=timeout,
             )
             if result.returncode == 0:
                 return result
@@ -467,6 +531,126 @@ def _classify_adb_error(stderr: str) -> str:
     if "No space left on device" in stderr:
         return "Host disk is full"
     return stderr.strip()
+
+
+# ---------------------------------------------------------------------------
+# Device capture helpers (databases, media and identity)
+# ---------------------------------------------------------------------------
+
+
+def transfer_timeout(size_bytes: int) -> float:
+    """Per-call timeout for transferring or hashing a file, assuming at least 1 MiB/s."""
+    return _ADB_TIMEOUT + size_bytes / (1024 * 1024)
+
+
+def get_device_identity(logger) -> dict[str, str]:
+    """Return persistent identity properties of the connected device ('' when unreadable)."""
+    keys = ("serialno", "manufacturer", "model")
+    script = "; ".join(
+        f"getprop {p}" for p in ("ro.serialno", "ro.product.manufacturer", "ro.product.model")
+    )
+    result = _run_adb(["adb", "shell", script], logger)
+    values = [line.strip() for line in result.stdout.decode(errors="replace").splitlines()]
+    values += [""] * len(keys)
+    return dict(zip(keys, values[: len(keys)], strict=True))
+
+
+def list_remote_tree(
+    remote_dir: str, logger, timeout: float = _ADB_TIMEOUT
+) -> tuple[str, list[tuple[str, int, str]], str | None]:
+    """List regular files under a remote directory, with size and modification time.
+
+    Returns (status, entries, error). status is 'listed', 'absent' (no such
+    directory), 'inaccessible' (exists but not readable) or 'failed' (the
+    listing did not complete or could not be parsed). entries are
+    (remote_path, size, mtime) tuples; mtime is kept as the device reported it.
+    Unlike enumerate_remote_files, an error anywhere fails the whole listing
+    rather than silently dropping the affected entries.
+    """
+    q = shlex.quote(remote_dir)
+    guard = (
+        f"if [ ! -e {q} ]; then echo {_ROOT_ABSENT}; "
+        f"elif [ ! -d {q} ] || [ ! -r {q} ] || [ ! -x {q} ]; then echo {_ROOT_DENIED}; "
+        "else "
+    )
+    # Older Android find implementations lack -printf and may exceed argv
+    # limits with -exec ... {} +. Null-delimited, bounded stat batches provide
+    # the same fields (whole-second mtimes); pipefail preserves find errors.
+    stat_format = shlex.quote("%s\t%Y\t%n")
+    listings = (
+        f"find {q} -type f -printf '%s\\t%T@\\t%p\\n'",
+        f"set -o pipefail && find {q} -type f -print0 | "
+        f"xargs -0 -r -n 64 -s 32768 stat -c {stat_format}",
+    )
+    for index, listing in enumerate(listings):
+        script = f"{guard}{listing} && echo {_LISTING_END}; fi"
+        try:
+            result = _run_adb(["adb", "shell", script], logger, timeout)
+        except subprocess.CalledProcessError as e:
+            result = e
+        except Exception as e:
+            return "failed", [], str(e)
+        stdout = (result.stdout or b"").decode(errors="replace")
+        stderr = (result.stderr or b"").decode(errors="replace")
+        if index == 0 and re.search(
+            r"^find:\s*(?:bad arg(?:ument)?|bad option|unknown|unrecognized|invalid|unsupported)"
+            r"\b[^\r\n]*-printf\b",
+            f"{stdout}\n{stderr}",
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            logger.info("Device find lacks -printf; using batched stat for listing.")
+            continue
+        if result.returncode or stderr.strip():
+            return "failed", [], _classify_adb_error(stderr) or f"exit status {result.returncode}"
+        break
+
+    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    lines = [line for line in lines if line.strip()]
+    if lines == [_ROOT_ABSENT]:
+        return "absent", [], None
+    if lines == [_ROOT_DENIED]:
+        return "inaccessible", [], "directory exists but is not readable"
+    if not lines or lines[-1] != _LISTING_END:
+        return "failed", [], "listing did not complete"
+
+    entries = []
+    prefix = remote_dir.rstrip("/") + "/"
+    for line in lines[:-1]:
+        parts = line.split("\t", 2)
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[2].startswith(prefix):
+            return "failed", [], f"unexpected listing line: {line[:200]!r}"
+        entries.append((parts[2], int(parts[0]), parts[1]))
+    return "listed", entries, None
+
+
+def probe_digest_tool(logger) -> tuple[str, str] | None:
+    """Return (algorithm, binary) of a working device digest tool, preferring SHA-256."""
+    for algorithm, binary, empty_digest in _DIGEST_TOOLS:
+        try:
+            result = _run_adb(["adb", "shell", f"{binary} < /dev/null"], logger)
+        except Exception as e:
+            logger.debug(f"Device digest tool {binary} unavailable: {e}")
+            continue
+        out = result.stdout.decode(errors="replace").split()
+        if out and out[0].lower() == empty_digest:
+            logger.debug(f"Device digest tool: {binary}")
+            return algorithm, binary
+    return None
+
+
+def remote_file_digest(remote_path: str, binary: str, logger, timeout: float) -> str:
+    """Return the lowercase hex digest of a remote file computed on the device."""
+    result = _run_adb(["adb", "shell", f"{binary} {shlex.quote(remote_path)}"], logger, timeout)
+    out = result.stdout.decode(errors="replace").split()
+    digest = out[0].lower() if out else ""
+    if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{64}", digest):
+        raise RuntimeError(f"unexpected {binary} output: {' '.join(out)[:200]!r}")
+    return digest
+
+
+def pull_remote_file(remote_path: str, local_path: str, logger, timeout: float) -> None:
+    """Copy one remote file to local_path with adb pull (no shell quoting involved)."""
+    _run_adb(["adb", "pull", remote_path, local_path], logger, timeout)
 
 
 def enumerate_remote_files(wa_media_root: str, logger) -> list:

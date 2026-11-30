@@ -21,8 +21,12 @@
     return p.includes('voice notes') || p.includes('ptt-') || /(^|\/)audi_|\.opus($|\?)/i.test(p);
   }
 
+  function mediaVariants(msg) {
+    return msg.attachments?.length ? msg.attachments.map(item => ({...msg, ...item})) : [msg];
+  }
+
   function isGrouableMedia(msg) {
-    return !msg.is_view_once && msg.archive_path && !isVideoNote(msg) &&
+    return !msg.attachments?.length && !msg.is_view_once && msg.archive_path && !isVideoNote(msg) &&
       (msg.media_type === 'image' || msg.media_type === 'video' || msg.media_type === 'gif');
   }
 
@@ -283,7 +287,7 @@
       // Build a lightweight media element (no caption, no reactions in grid)
       const wrap = document.createElement('div');
       wrap.className = 'msg-media';
-      const src = MEDIA + msg.archive_path;
+      const src = mediaUrl(msg.archive_path);
       const mt = msg.media_type;
 
       if (mt === 'image' || mt === 'sticker') {

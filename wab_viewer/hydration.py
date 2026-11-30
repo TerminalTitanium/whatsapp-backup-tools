@@ -9,6 +9,9 @@ import re
 import sqlite3
 from pathlib import Path
 
+from shared.db import classify_media_type
+
+from .managed_contacts import contact_value, has_managed_contacts
 from .protobuf import (
     _extract_ios_link_description,
     _extract_ios_mentions,
@@ -34,7 +37,9 @@ def _strip_none_reactions(rows: list) -> list:
     return result
 
 
-def _normalize_message_rows(rows: list) -> list[dict]:
+def _normalize_message_rows(
+    rows: list, attachment_index: sqlite3.Connection | None = None
+) -> list[dict]:
     """Ensure message rows are JSON-serializable dictionaries and unpack waveform BLOBs."""
     result = []
     for r in rows:
@@ -52,6 +57,43 @@ def _normalize_message_rows(rows: list) -> list[dict]:
         else:
             d["waveform"] = None
         result.append(d)
+    if attachment_index is not None:
+        live = {
+            row["msg_id"]: row
+            for row in result
+            if not row.get("is_preserved") and isinstance(row.get("msg_id"), int)
+        }
+        if live:
+            by_message = collections.defaultdict(list)
+            marks = ",".join("?" for _ in live)
+            for mid, kind, slot, original, archived in attachment_index.execute(
+                f"""SELECT message_row_id, kind, media_row_id, original_path, archive_path
+                    FROM offline_current_attachments WHERE message_row_id IN ({marks})
+                    ORDER BY message_row_id, archive_path IS NULL, (kind != 'media'), kind, media_row_id""",
+                list(live),
+            ):
+                media_type = classify_media_type(original, archived)
+                by_message[mid].append(
+                    dict(
+                        kind=kind,
+                        media_row_id=slot,
+                        archive_path=archived,
+                        media_type=media_type,
+                        media_name=os.path.basename(original or archived or ""),
+                    )
+                )
+            for mid, row in live.items():
+                items = by_message[mid]
+                # A cached original-path result must never fill another message's missing slot.
+                row["archive_path"] = items[0]["archive_path"] if items else None
+                if items:
+                    first = items[0]
+                    row["attachment_kind"] = first["kind"]
+                    row["attachment_row_id"] = first["media_row_id"]
+                    if first["kind"] == "extended":
+                        row["media_type"] = first["media_type"]
+                if len(items) > 1:
+                    row["attachments"] = items
     return result
 
 
@@ -291,6 +333,8 @@ def _hydrate_android_service_participants(
     )
     is_lid_pred = "j_part_raw.server = 'lid'" if has_jid_server else "0"
 
+    managed = has_managed_contacts(conn)
+    managed_name = contact_value("mcp.user_jid_row_id") if managed else "NULL"
     p_map: dict[int, list[str]] = {}
     for i in range(0, len(msg_ids), 900):
         chunk = msg_ids[i : i + 900]
@@ -298,6 +342,7 @@ def _hydrate_android_service_participants(
         sql = f"""
             SELECT
                 mcp.message_row_id,
+                {managed_name} AS managed_name,
                 j_part_raw.user AS raw_user,
                 {server_col}
                 {raw_str_col}
@@ -329,6 +374,8 @@ def _hydrate_android_service_participants(
 
             if raw_str == "lid_me" or raw_u == "me":
                 name = "You"
+            elif managed:
+                name = pr["managed_name"] or "Unknown Contact"
             elif c_name:
                 name = c_name
             elif (real_u or (raw_s != "lid" and raw_u)) == "0":
@@ -1093,8 +1140,10 @@ def _load_android_contact_chats(
             if "raw_string" in jid_cols
             else "1=1"
         )
+        managed = has_managed_contacts(wa_conn)
+        key_expr = contact_value("c.jid_row_id", "chat_key") if managed else "NULL"
         sql = f"""
-            SELECT c._id, j.user AS j_user, {j2_user_col} AS j2_user
+            SELECT c._id, j.user AS j_user, {j2_user_col} AS j2_user, {key_expr}
             FROM chat c
             JOIN jid j ON j._id = c.jid_row_id
             {jmr_join}
@@ -1104,6 +1153,9 @@ def _load_android_contact_chats(
               AND {raw_cond}
         """
         for r in wa_conn.execute(sql).fetchall():
+            if managed and r[3]:
+                token_to_chat.setdefault(r[3], r[3])
+                continue
             j_clean = (r[1] or "").split(":")[0]
             j2_clean = (r[2] or "").split(":")[0]
             cid = j2_clean or j_clean or str(r[0])
@@ -1206,6 +1258,11 @@ def _resolve_android_mention_tokens(
     con_name_expr = "con.display_name, con.folder" if has_cr else "NULL, NULL"
     ldn_name_expr = "ldn.display_name" if has_ldn else "NULL"
 
+    managed = has_managed_contacts(wa_conn)
+    if managed:
+        con_name_expr = f"COALESCE({contact_value('j._id')}, 'Unknown Contact'), NULL"
+    managed_key = contact_value("j._id", "chat_key") if managed else "NULL"
+
     def _build_entry(
         j_user: str | None,
         j_server: str | None,
@@ -1215,6 +1272,7 @@ def _resolve_android_mention_tokens(
         con_name: str | None,
         con_folder: str | None,
         ldn_name: str | None,
+        resolved_key: str | None,
     ) -> tuple[str, dict] | None:
         cu = (j_user or "").split(":")[0]
         if not cu:
@@ -1237,7 +1295,9 @@ def _resolve_android_mention_tokens(
         else:
             name = f"{cu} (Unknown)"
         chat_id = None
-        if not is_self:
+        if not is_self and managed:
+            chat_id = token_to_chat.get(resolved_key)
+        elif not is_self:
             chat_id = token_to_chat.get(cu) or (token_to_chat.get(c2) if c2 else None)
         return cu, {
             "name": name,
@@ -1256,7 +1316,7 @@ def _resolve_android_mention_tokens(
                 q_rows = wa_conn.execute(
                     f"""
                     SELECT mm.message_row_id, j.user, {j_server_expr}, {j_raw_expr},
-                           {j2_user_expr}, {j2_raw_expr}, {con_name_expr}, {ldn_name_expr}
+                           {j2_user_expr}, {j2_raw_expr}, {con_name_expr}, {ldn_name_expr}, {managed_key}
                     FROM {tbl} mm
                     JOIN jid j ON j._id = mm.jid_row_id
                     {jmr_join}
@@ -1267,12 +1327,13 @@ def _resolve_android_mention_tokens(
                     chunk,
                 ).fetchall()
                 for r in q_rows:
-                    built = _build_entry(r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8])
+                    built = _build_entry(*r[1:])
                     if built is not None:
                         tok, entry = built
                         per_msg.setdefault(int(r[0]), {})[tok] = entry
 
     if legacy_tokens:
+        ambiguous_tokens = set()
         tok_list = list(legacy_tokens)
         for i in range(0, len(tok_list), 400):
             chunk = tok_list[i : i + 400]
@@ -1280,7 +1341,7 @@ def _resolve_android_mention_tokens(
             q_rows = wa_conn.execute(
                 f"""
                 SELECT j.user, {j_server_expr}, {j_raw_expr},
-                       {j2_user_expr}, {j2_raw_expr}, {con_name_expr}, {ldn_name_expr}
+                       {j2_user_expr}, {j2_raw_expr}, {con_name_expr}, {ldn_name_expr}, {managed_key}
                 FROM jid j
                 {jmr_join}
                 {cr_join}
@@ -1290,11 +1351,22 @@ def _resolve_android_mention_tokens(
                 chunk,
             ).fetchall()
             for r in q_rows:
-                built = _build_entry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7])
+                built = _build_entry(*r)
                 if built is not None:
                     tok, entry = built
                     # Conservative lookup: only accept if resolved to a real identity
-                    if not entry["name"].endswith("(Unknown)"):
+                    if managed and (
+                        tok in ambiguous_tokens
+                        or (tok in legacy_resolved and legacy_resolved[tok] != entry)
+                    ):
+                        ambiguous_tokens.add(tok)
+                        legacy_resolved[tok] = {
+                            "name": "Unknown Contact",
+                            "chat_id": None,
+                            "chat_type": None,
+                            "is_self": False,
+                        }
+                    elif not entry["name"].endswith("(Unknown)"):
                         legacy_resolved[tok] = entry
 
     return per_msg, legacy_resolved
@@ -1647,14 +1719,24 @@ def _hydrate_live_photos(
         if not mids:
             return
         ph = ",".join("?" * len(mids))
+        managed = False
         try:
             try:
+                managed = wa_conn.execute(
+                    "SELECT 1 FROM arch.sqlite_master WHERE name='offline_current_attachments' AND type='table'"
+                ).fetchone()
+                join = (
+                    "LEFT JOIN arch.offline_current_attachments ac ON ac.message_row_id = ma.child_message_row_id "
+                    "AND ac.kind='media' AND ac.media_row_id=mm.rowid"
+                    if managed
+                    else "LEFT JOIN arch.archive_copies ac ON ac.original_path = mm.file_path"
+                )
                 p_rows = wa_conn.execute(
                     f"""
                     SELECT ma.parent_message_row_id, mm.file_path, ac.archive_path
                     FROM message_association ma
                     LEFT JOIN message_media mm ON mm.message_row_id = ma.child_message_row_id
-                    LEFT JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
+                    {join}
                     WHERE ma.association_type = 11
                       AND ma.parent_message_row_id IN ({ph})
                     """,
@@ -1674,7 +1756,7 @@ def _hydrate_live_photos(
 
             parent_live_map = {}
             for pr in p_rows:
-                path = pr[2] or pr[1]
+                path = pr[2] if managed else (pr[2] or pr[1])
                 if path:
                     parent_live_map[pr[0]] = path
 

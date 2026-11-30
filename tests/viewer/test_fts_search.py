@@ -535,7 +535,7 @@ class TestChatListSearchAndDescription:
         # Subtitle logic contains Group chat fallback
         assert "'Group chat'" in js
         # Subtitle logic formats contact phone number
-        assert "formatPhoneNumber(chat.phone_number || chat.id)" in js
+        assert "formatPhoneNumber(chat.phone_number ?? chat.id)" in js
         # Client-side search filters include description and phone_number
         assert "c.description" in js
         assert "c.phone_number" in js

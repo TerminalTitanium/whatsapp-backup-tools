@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from ..managed_contacts import has_managed_contacts
+
 
 def _group_members_android(conn, chat_id: str) -> list:
     # Note on Android WhatsApp: User-chosen friendly push names (wa_name) reside
@@ -36,6 +38,39 @@ def _group_members_android(conn, chat_id: str) -> list:
         if has_lid_dn
         else ""
     )
+
+    if has_managed_contacts(conn):
+        rosters = []
+        if has_gpu and {"group_jid_row_id", "user_jid_row_id"} <= {
+            r[1] for r in conn.execute("PRAGMA table_info(group_participant_user)")
+        }:
+            rosters.append("""
+                SELECT user_jid_row_id AS rid, NULL AS native_jid FROM group_participant_user
+                WHERE group_jid_row_id=(SELECT jid_row_id FROM chat WHERE _id=?)
+            """)
+        if "group_participants" in tables and has_raw_string:
+            rosters.append("""
+                SELECT j._id AS rid, gp.jid AS native_jid FROM group_participants gp
+                LEFT JOIN jid j ON j.raw_string=gp.jid
+                WHERE gp.gjid=(SELECT g.raw_string FROM chat c JOIN jid g ON g._id=c.jid_row_id WHERE c._id=?)
+            """)
+        rosters.append("""
+            SELECT sender_jid_row_id AS rid, NULL AS native_jid FROM message
+            WHERE chat_row_id=? AND from_me=0 AND sender_jid_row_id IS NOT NULL
+        """)
+        for roster in rosters:
+            rows = conn.execute(
+                f"""
+                SELECT COALESCE(i.display_name, 'Unknown Contact') AS name,
+                       COALESCE(i.phone, '') AS number
+                FROM ({roster}) p LEFT JOIN _managed_contacts i ON i.jid_row_id=p.rid
+                GROUP BY COALESCE(i.chat_key, p.native_jid, p.rid) ORDER BY name, number
+            """,
+                (chat_id,),
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+        return []
 
     # 1. Modern WhatsApp: group_participant_user
     if has_gpu:
