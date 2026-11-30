@@ -6,6 +6,7 @@ import json
 import plistlib
 import shutil
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -31,7 +32,7 @@ def _native(path, rows=(), owner=A):
     profile = path / "Media/Profile"
     profile.mkdir(parents=True)
     db = path / "ChatStorage.sqlite"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute(
             "CREATE TABLE ZWAPROFILEPICTUREITEM (ZJID TEXT, ZPICTUREID TEXT, ZREQUESTDATE REAL, ZPATH TEXT)"
         )
