@@ -81,8 +81,7 @@
     avatar.className = 'chat-item-avatar';
     const chatName = m.chat_name || 'Chat';
     const avatarKey = m.chat_phone || m.chat_id || chatName;
-    avatar.style.backgroundColor = getAvatarColor(avatarKey);
-    avatar.textContent = getInitials(chatName);
+    renderLocalAvatar(avatar, chatName, avatarKey, m.chat_type, m.chat_id);
     avatar.setAttribute('aria-hidden', 'true');
     el.appendChild(avatar);
 

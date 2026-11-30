@@ -40,6 +40,56 @@
     return Array.from(cleaned).slice(0, 2).join('').toUpperCase();
   }
 
+  // One inexpensive map request covers the list, open chat and the info drawer.
+  // Use immutable digest URLs, not a cached image URL keyed only by chat ID.
+  let localAvatars = {};
+  let avatarMapRequest = null;
+
+  function renderLocalAvatar(el, name, colorKey, type, id) {
+    el.dataset.avatarName = name || '';
+    el.dataset.avatarType = type || '';
+    el.dataset.avatarId = id == null ? '' : String(id);
+    el.style.backgroundColor = getAvatarColor(colorKey);
+    paintLocalAvatar(el);
+  }
+
+  function paintLocalAvatar(el) {
+    const map = localAvatars[el.dataset.avatarType] || {};
+    const key = el.dataset.avatarId;
+    const file = Object.hasOwn(map, key) ? map[key] : '';
+    if (file && el.dataset.avatarRendered === file) return;
+    el.textContent = getInitials(el.dataset.avatarName);
+    el.dataset.avatarRendered = file || '';
+    el._avatarRequest = null;
+    if (!file || !/^[0-9a-f]{64}\.(jpg|png|webp)$/.test(file)) return;
+    const img = document.createElement('img');
+    img.className = 'local-avatar-image';
+    img.alt = '';
+    el._avatarRequest = img;
+    img.onload = () => {
+      if (el._avatarRequest === img) el.replaceChildren(img);
+    };
+    img.onerror = () => {
+      if (el._avatarRequest !== img) return;
+      el.textContent = getInitials(el.dataset.avatarName);
+      delete el.dataset.avatarRendered;
+    };
+    img.src = API + '/avatar/' + file;
+  }
+
+  function refreshLocalAvatars() {
+    if (avatarMapRequest) return avatarMapRequest;
+    avatarMapRequest = fetch(API + '/avatars', {cache: 'no-store'})
+      .then(r => { if (!r.ok) throw new Error('Avatars unavailable'); return r.json(); })
+      .then(map => {
+        localAvatars = map;
+        document.querySelectorAll('[data-avatar-type]').forEach(paintLocalAvatar);
+      })
+      .catch(() => {})  // Keep already loaded local images on a transient connection failure.
+      .finally(() => { avatarMapRequest = null; });
+    return avatarMapRequest;
+  }
+
   function formatPhoneNumber(num) {
     if (!num) return '';
     const clean = String(num).trim();
@@ -50,7 +100,7 @@
     if (digits.length === 11 && digits.startsWith('1')) {
       return `+1 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
     }
-    if (digits.length === 10) {
+    if (digits.length === 10 && !clean.startsWith('+')) {
       return `+1 (${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
     }
     return clean.startsWith('+') ? clean : `+${clean}`;

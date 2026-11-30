@@ -302,7 +302,7 @@ function renderBubble(unit) {
     } else if (msg.media_type === 'location' || msg.media_type === 'live_location') {
       bubble.classList.add('has-media');
       bubble.appendChild(renderLocation(msg));
-    } else if (msg.media_type === 'text' || !msg.archive_path) {
+    } else if (!msg.attachments?.length && (msg.media_type === 'text' || !msg.archive_path)) {
       if (!msg.archive_path && msg.media_type !== 'text' && msg.media_type !== 'link') {
         bubble.classList.add('has-media');
         if (msg.media_type === 'audio' && isVoiceNote(msg) && (msg.waveform || msg.audio_waveform)) {
@@ -327,8 +327,9 @@ function renderBubble(unit) {
       }
     } else {
       bubble.classList.add('has-media');
-      const mediaEl = renderMedia(msg);
-      bubble.appendChild(mediaEl);
+      for (const attachment of mediaVariants(msg)) {
+        bubble.appendChild(attachment.archive_path ? renderMedia(attachment) : renderMissingMedia(attachment));
+      }
       if (msg.text_body && msg.media_type !== 'vcard') {
         const cap = document.createElement('div');
         cap.className = 'msg-caption';

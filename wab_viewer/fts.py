@@ -5,11 +5,14 @@ from __future__ import annotations
 import sqlite3
 import threading
 import traceback
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .db_cache import _ensure_jid_map_resolved, _find_ios_db, get_cache_db_path
+from .managed_contacts import managed_source
 from .preserved import _detect_preserved_db
+from .preserved_routes import use_retained_routes
 from .protobuf import _parse_ios_poll_blob
 from .queries.sql_builder import (
     _ANDROID_HD_DEDUP_CLAUSE,
@@ -148,9 +151,15 @@ def _fts_android_chat(
     chat_type: str,
     on_progress,
     hd_clause: str,
+    android_chat_filter=None,
 ):
-    _ensure_jid_map_resolved(wa_conn, None)
-    chat_pred, chat_params = _resolve_android_chat_filter(wa_conn, chat_id, chat_type, {})
+    if android_chat_filter is None:
+        _ensure_jid_map_resolved(wa_conn, None)
+        chat_pred, chat_params = _resolve_android_chat_filter(wa_conn, chat_id, chat_type, {})
+    else:
+        # The managed timeline route has already resolved the exact native chat
+        # rows, so a second full JID resolution in a background worker is wasteful.
+        chat_pred, chat_params = android_chat_filter
     has_poll_opt = wa_conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_poll_option'"
     ).fetchone()
@@ -256,27 +265,35 @@ def _build_fts_chat(
     chat_id: str,
     chat_type: str,
     on_progress=None,
+    android_chat_filter=None,
 ):
     if wa_db_path:
-        wa_conn = sqlite3.connect(wa_db_path)
-        wa_conn.row_factory = sqlite3.Row
-        if source_type == "android":
-            has_android_hd = _check_android_hd_association(wa_conn)
-            hd_clause = _ANDROID_HD_DEDUP_CLAUSE if has_android_hd else ""
-            _fts_android_chat(wa_conn, cache_conn, chat_id, chat_type, on_progress, hd_clause)
-        else:
-            ext_db = _find_ios_db(wa_db_path, "ExtChatDatabase.sqlite", None)
-            if not ext_db:
-                ext_db = _find_ios_db(wa_db_path, "ExtChatDB/ExtChatDatabase.sqlite", None)
-            has_ios_hd = _check_ios_hd_association(wa_db_path, ext_db)
-            hd_clause = _IOS_HD_DEDUP_CLAUSE if has_ios_hd else ""
-            if has_ios_hd and ext_db:
-                try:
-                    wa_conn.execute("ATTACH DATABASE ? AS ext", (str(ext_db),))
-                except sqlite3.OperationalError:
-                    hd_clause = ""
-            _fts_ios_chat(wa_conn, cache_conn, chat_id, on_progress, hd_clause)
-        wa_conn.close()
+        with closing(sqlite3.connect(wa_db_path)) as wa_conn:
+            wa_conn.row_factory = sqlite3.Row
+            if source_type == "android":
+                has_android_hd = _check_android_hd_association(wa_conn)
+                hd_clause = _ANDROID_HD_DEDUP_CLAUSE if has_android_hd else ""
+                _fts_android_chat(
+                    wa_conn,
+                    cache_conn,
+                    chat_id,
+                    chat_type,
+                    on_progress,
+                    hd_clause,
+                    android_chat_filter,
+                )
+            else:
+                ext_db = _find_ios_db(wa_db_path, "ExtChatDatabase.sqlite", None)
+                if not ext_db:
+                    ext_db = _find_ios_db(wa_db_path, "ExtChatDB/ExtChatDatabase.sqlite", None)
+                has_ios_hd = _check_ios_hd_association(wa_db_path, ext_db)
+                hd_clause = _IOS_HD_DEDUP_CLAUSE if has_ios_hd else ""
+                if has_ios_hd and ext_db:
+                    try:
+                        wa_conn.execute("ATTACH DATABASE ? AS ext", (str(ext_db),))
+                    except sqlite3.OperationalError:
+                        hd_clause = ""
+                _fts_ios_chat(wa_conn, cache_conn, chat_id, on_progress, hd_clause)
 
     pres_path = None
     if wa_db_path:
@@ -285,10 +302,13 @@ def _build_fts_chat(
             pres_path = _detect_preserved_db(Path(wa_db_path).parent.parent)
     if pres_path and pres_path.exists():
         try:
-            with sqlite3.connect(
-                f"file:{pres_path.resolve().as_posix()}?mode=ro", uri=True
+            with closing(
+                sqlite3.connect(pres_path.resolve().as_uri() + "?mode=ro", uri=True)
             ) as p_conn:
                 p_conn.row_factory = sqlite3.Row
+                if source_type == "android" and managed_source(wa_db_path):
+                    cache_path = cache_conn.execute("PRAGMA database_list").fetchone()[2]
+                    use_retained_routes(p_conn, cache_path)
                 _fts_preserved_chat(p_conn, cache_conn, chat_id, chat_type, on_progress)
         except Exception:
             pass
@@ -312,38 +332,31 @@ def _ensure_chat_indexed(
 
 
 def _maybe_start_indexing(
-    chat_id: str,
-    chat_type: str,
-    cache_conn,
-    source_type: str,
-    wa_db_path: str,
-    output_root: Path,
-    indexing_state: dict,
-    indexing_lock,
+    ctx: ViewerContext, chat_id: str, chat_type: str, android_chat_filter=None
 ):
     key = (chat_id, chat_type)
-    already = cache_conn.execute(
-        "SELECT 1 FROM indexed_chats WHERE chat_id = ? AND chat_type = ?", key
-    ).fetchone()
+    already = (
+        ctx.get_cache()
+        .execute("SELECT 1 FROM indexed_chats WHERE chat_id = ? AND chat_type = ?", key)
+        .fetchone()
+    )
     if already:
         return
-    with indexing_lock:
-        if key in indexing_state:
+    with ctx.indexing_lock:
+        if key in ctx.indexing_state:
             return
-        indexing_state[key] = "indexing"
-    threading.Thread(
-        target=_bg_index_chat,
-        args=(
-            str(get_cache_db_path(output_root)),
-            source_type,
-            wa_db_path,
-            chat_id,
-            chat_type,
-            indexing_state,
-            indexing_lock,
-        ),
-        daemon=True,
-    ).start()
+        ctx.indexing_state[key] = "indexing"
+    ctx.start_worker(
+        _bg_index_chat,
+        str(get_cache_db_path(ctx.output_root)),
+        ctx.source_type,
+        ctx.wa_db_path,
+        chat_id,
+        chat_type,
+        ctx.indexing_state,
+        ctx.indexing_lock,
+        android_chat_filter,
+    )
 
 
 def _bg_index_chat(
@@ -354,6 +367,7 @@ def _bg_index_chat(
     chat_type: str,
     state: dict,
     lock: threading.Lock,
+    android_chat_filter=None,
 ):
     try:
         cache_conn = sqlite3.connect(cache_db_path)
@@ -361,7 +375,14 @@ def _bg_index_chat(
             cache_conn.execute("PRAGMA journal_mode = WAL")
             cache_conn.execute("PRAGMA synchronous = NORMAL")
             cache_conn.row_factory = sqlite3.Row
-            _build_fts_chat(cache_conn, source_type, wa_db_path, chat_id, chat_type)
+            _build_fts_chat(
+                cache_conn,
+                source_type,
+                wa_db_path,
+                chat_id,
+                chat_type,
+                android_chat_filter=android_chat_filter,
+            )
         finally:
             cache_conn.close()
     except Exception:
@@ -373,6 +394,7 @@ def _bg_index_chat(
 
 def bg_index_all(ctx: ViewerContext) -> None:
     """Index every eligible chat in the background for bulk FTS5 initialization."""
+    wa_conn_bulk = cache_bulk = None
     try:
         wa_conn_bulk = sqlite3.connect(ctx.wa_db_path)
         wa_conn_bulk.row_factory = sqlite3.Row
@@ -391,14 +413,18 @@ def bg_index_all(ctx: ViewerContext) -> None:
                 bulk_g_parts.append("(j.raw_string IS NOT NULL AND j.raw_string LIKE '%@g.us')")
             bulk_is_group = " OR ".join(bulk_g_parts)
 
-            chat_rows = wa_conn_bulk.execute(f"""
-                SELECT
-                    CASE WHEN ({bulk_is_group}) THEN CAST(c._id AS TEXT)
-                         ELSE COALESCE(
+            if ctx.caps.managed_android:
+                contact_key = "COALESCE((SELECT chat_key FROM _managed_contacts WHERE jid_row_id=c.jid_row_id), 'chat:' || c._id)"
+            else:
+                contact_key = f"""COALESCE(
                              {_clean_user_sql("j_real.user")},
                              {_clean_user_sql("j.user")},
                              CAST(c._id AS TEXT)
-                         )
+                         )"""
+            chat_rows = wa_conn_bulk.execute(f"""
+                SELECT
+                    CASE WHEN ({bulk_is_group}) THEN CAST(c._id AS TEXT)
+                         ELSE {contact_key}
                     END AS id,
                     CASE WHEN ({bulk_is_group}) THEN 'group' ELSE 'contact' END AS type
                 FROM chat c
@@ -439,6 +465,7 @@ def bg_index_all(ctx: ViewerContext) -> None:
             """).fetchall()
             total = wa_conn_bulk.execute("SELECT COUNT(*) FROM ZWAMESSAGE").fetchone()[0]
         wa_conn_bulk.close()
+        wa_conn_bulk = None
 
         with ctx.indexing_lock:
             ctx.bulk_index_state["total_msgs"] = total
@@ -452,6 +479,12 @@ def bg_index_all(ctx: ViewerContext) -> None:
         def _on_progress(n):
             with ctx.indexing_lock:
                 ctx.bulk_index_state["indexed_msgs"] += n
+
+        if ctx.caps.managed_android and ctx.preserved_db_path:
+            retained = cache_bulk.execute(
+                "SELECT DISTINCT chat_key AS id, chat_type AS type FROM retained_chat_routes"
+            )
+            chat_rows += retained.fetchall()
 
         for row in chat_rows:
             already = cache_bulk.execute(
@@ -470,12 +503,15 @@ def bg_index_all(ctx: ViewerContext) -> None:
 
         cache_bulk.execute("INSERT INTO message_index_fts(message_index_fts) VALUES('optimize')")
         cache_bulk.execute("PRAGMA optimize")
-        cache_bulk.execute("PRAGMA wal_checkpoint(PASSIVE)")
         cache_bulk.commit()
-        cache_bulk.close()
+        cache_bulk.execute("PRAGMA wal_checkpoint(PASSIVE)")
     except Exception:
         print(f"[wab_viewer] Bulk index error:\n{traceback.format_exc()}")
     finally:
+        if wa_conn_bulk is not None:
+            wa_conn_bulk.close()
+        if cache_bulk is not None:
+            cache_bulk.close()
         with ctx.indexing_lock:
             ctx.bulk_index_state["running"] = False
             ctx.bulk_index_state["indexed_msgs"] = ctx.bulk_index_state["total_msgs"]

@@ -7,6 +7,72 @@ import re
 import sqlite3
 from pathlib import Path
 
+from wab_archiver.android_handler import meaningful_contact_name
+from wab_archiver.offline_chat_paths import phone_from_jid
+
+from .managed_contacts import has_managed_contacts
+
+
+def _retained_contact_labels(conn, jids):
+    """Use the retained full JID even if the contact has left the active message database."""
+    labels = {}
+    all_jids = sorted({jid for jid in jids if jid})
+    saved_lid_names = conn.execute(
+        "SELECT 1 FROM arch.sqlite_master WHERE name='offline_native_contact_names'"
+    ).fetchone()
+    for start in range(0, len(all_jids), 400):
+        batch = all_jids[start : start + 400]
+        marks = ",".join("?" for _ in batch)
+        labels.update(
+            {
+                jid: (name, phone or "")
+                for jid, name, phone in conn.execute(
+                    f"SELECT native_jid, display_name, phone FROM _managed_contacts WHERE native_jid IN ({marks})",
+                    batch,
+                )
+            }
+        )
+        if saved_lid_names:
+            for jid, name in conn.execute(
+                f"SELECT native_jid,display_name FROM arch.offline_native_contact_names WHERE native_jid IN ({marks})",
+                batch,
+            ):
+                labels.setdefault(jid, (name, ""))
+        old_numbers = {jid: phone_from_jid(jid) for jid in batch if jid not in labels}
+        phones = sorted({phone for phone in old_numbers.values() if phone})
+        names = {}
+        if phones:
+            marks = ",".join("?" for _ in phones)
+            names.update(
+                conn.execute(
+                    f"SELECT number, display_name FROM arch.contacts WHERE number IN ({marks})",
+                    phones,
+                )
+            )
+        for jid, phone in old_numbers.items():
+            labels[jid] = (
+                (meaningful_contact_name(names.get(phone)) or "+" + phone)
+                if phone
+                else "Unknown Contact",
+                phone or "",
+            )
+    return labels
+
+
+def refresh_preserved_senders(rows, conn):
+    if not rows or conn is None or not has_managed_contacts(conn):
+        return
+    incoming = [r for r in rows if not r.get("from_me")]
+
+    def sender_jid(row):
+        return row.get("sender_jid") or (
+            row.get("chat_jid") if row.get("chat_type") == "contact" else None
+        )
+
+    labels = _retained_contact_labels(conn, (sender_jid(row) for row in incoming))
+    for row in incoming:
+        row["sender"], row["sender_phone"] = labels.get(sender_jid(row), ("Unknown Contact", ""))
+
 
 def _detect_preserved_db(output_root: Path) -> Path | None:
     wa_db_dir = output_root / "Whatsapp Databases"
@@ -26,6 +92,8 @@ def _query_preserved_messages(
     before_inclusive: bool,
     after_inclusive: bool,
     limit: int,
+    include_timestamp_peers: bool = False,
+    live_conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
     type_clause = " AND chat_type = ?" if chat_type else ""
     type_params = [chat_type] if chat_type else []
@@ -53,6 +121,19 @@ def _query_preserved_messages(
             ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?
         """
         rows = pres_conn.execute(sql, [chat_id] + type_params + [limit]).fetchall()
+
+    if include_timestamp_peers and len(rows) == limit and rows:
+        # A timestamp-only cursor cannot resume partway through a timestamp.
+        last = rows[-1]
+        op = ">" if before is None and after is not None else "<"
+        order = "ASC" if op == ">" else "DESC"
+        rows.extend(
+            pres_conn.execute(
+                f"SELECT rowid, * FROM preserved_messages WHERE chat_id = ?{type_clause} "
+                f"AND timestamp_ms = ? AND rowid {op} ? ORDER BY rowid {order}",
+                [chat_id, *type_params, last["timestamp_ms"], last["rowid"]],
+            )
+        )
 
     result = []
     for r in rows:
@@ -131,6 +212,8 @@ def _query_preserved_messages(
                     if isinstance(d["service_metadata"], str)
                     else d["service_metadata"]
                 )
+                if isinstance(sm, dict) and isinstance(sm.get("attachments"), list):
+                    d["attachments"] = sm["attachments"]
                 if isinstance(sm, dict) and "link_preview" in sm:
                     lp = sm["link_preview"]
                     d["link_title"] = lp.get("title")
@@ -177,6 +260,7 @@ def _query_preserved_messages(
         )
         d.setdefault("raw_msg_type", 28 if d.get("is_video_note") else None)
         result.append(d)
+    refresh_preserved_senders(result, live_conn)
     return result
 
 
@@ -459,6 +543,7 @@ def _merge_preserved_chats(
     result: list[dict],
     pres_conn: sqlite3.Connection,
     archive_conn: sqlite3.Connection,
+    live_conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
     existing_chats = {(c["id"], c["type"]) for c in result}
     for c in result:
@@ -474,6 +559,8 @@ def _merge_preserved_chats(
         pres_cols = set()
 
     select_cols = ["chat_id", "chat_type", "newest_ts"]
+    if "chat_jid" in pres_cols:
+        select_cols.append("chat_jid")
     if "subject" in pres_cols:
         select_cols.append("subject")
     if "description" in pres_cols:
@@ -486,12 +573,19 @@ def _merge_preserved_chats(
     except sqlite3.OperationalError:
         pres_chats = []
 
+    managed = live_conn is not None and has_managed_contacts(live_conn)
+    labels = {}
+    if managed and "chat_jid" in pres_cols:
+        labels = _retained_contact_labels(
+            live_conn, (pc["chat_jid"] for pc in pres_chats if pc["chat_type"] == "contact")
+        )
     for pc in pres_chats:
         cid = pc["chat_id"]
         ctype = pc["chat_type"]
         if (cid, ctype) in existing_chats:
             continue
 
+        phone_number = "" if ctype == "group" else cid
         display_name = cid
         description = None
         if ctype == "group":
@@ -502,6 +596,8 @@ def _merge_preserved_chats(
                 display_name = grp_row["subject"]
             elif "subject" in pc.keys() and pc["subject"]:
                 display_name = pc["subject"]
+            elif managed:
+                display_name = "Unknown Group"
             elif grp_row and grp_row["folder"]:
                 display_name = grp_row["folder"]
 
@@ -521,6 +617,10 @@ def _merge_preserved_chats(
                             description = str(grp_desc_row["description"]).strip() or None
                 except sqlite3.OperationalError:
                     pass
+        elif managed:
+            jid = pc["chat_jid"] if "chat_jid" in pres_cols else None
+            display_name, phone = labels.get(jid, ("Unknown Contact", ""))
+            phone_number = "+" + phone if phone else ""
         else:
             con_row = archive_conn.execute(
                 "SELECT display_name, folder FROM contacts WHERE number = ?", (cid,)
@@ -570,7 +670,7 @@ def _merge_preserved_chats(
             {
                 "id": cid,
                 "type": ctype,
-                "phone_number": "" if ctype == "group" else cid,
+                "phone_number": phone_number,
                 "display_name": display_name,
                 "description": description,
                 "newest_ts": pc["newest_ts"],

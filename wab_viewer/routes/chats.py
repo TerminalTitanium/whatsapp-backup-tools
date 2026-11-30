@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import re
 import sqlite3
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, abort, jsonify, request, send_file
+from wab_archiver.avatar_store import AVATAR_EXTENSIONS, avatar_filename, read_avatar_image
 
-from ..context import get_viewer_context
+from ..context import collection_media_path_allowed, get_viewer_context
 from ..db_cache import _find_ios_call_history_db
 from ..hydration import (
     _format_android_service_row,
@@ -18,7 +20,9 @@ from ..hydration import (
     _media_type_from_path,
     _resolve_ios_jid,
 )
-from ..preserved import _merge_preserved_chats
+from ..managed_avatars import avatar_lookup, current_avatars
+from ..managed_contacts import contact_value, sender_name_sql
+from ..preserved import _merge_preserved_chats, _retained_contact_labels
 from ..protobuf import _extract_ios_group_description, _parse_ios_poll_blob
 from ..queries.calls import (
     _resolve_android_call_targets,
@@ -37,6 +41,46 @@ from ..system_events import ALLOWED_GROUP_SYSTEM_ACTIONS, format_participant_nam
 bp = Blueprint("chats", __name__)
 
 
+@bp.route("/api/avatars")
+def api_avatars():
+    """A lightweight uncached map, so avatar-only updates do not reload chat messages."""
+    ctx = get_viewer_context()
+    try:
+        result = avatar_lookup(ctx, current_avatars(ctx))
+    except (OSError, ValueError, sqlite3.Error):
+        # An absent/unreadable local image must not make the archive unusable.
+        result = {"contact": {}, "group": {}, "jid": {}}
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/api/avatar/<filename>")
+def api_avatar(filename):
+    """Serve only a current, verified image from this archive's owner manifest."""
+    ctx = get_viewer_context()
+    try:
+        row = next(
+            (row for row in current_avatars(ctx).values() if avatar_filename(row) == filename),
+            None,
+        )
+        if row is None:
+            abort(404)
+        data = read_avatar_image(ctx.output_root, row)
+    except (OSError, ValueError):
+        abort(404)
+    response = send_file(
+        io.BytesIO(data),
+        mimetype=AVATAR_EXTENSIONS[row["extension"]],
+        conditional=True,
+        etag=row["sha256"],
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @bp.route("/api/chats")
 def api_chats():
     ctx = get_viewer_context()
@@ -45,7 +89,7 @@ def api_chats():
         result = []
         pres = ctx.get_preserved()
         if pres is not None:
-            result = _merge_preserved_chats(result, pres, ctx.get_archive())
+            result = _merge_preserved_chats(result, pres, ctx.get_archive(), live_conn=ctx.get_wa())
         return jsonify(result)
 
     if ctx.source_type == "android":
@@ -126,27 +170,30 @@ def api_chats():
         )
         ldn_chat_user_arm = "NULLIF(ldn_c.username, '')," if ctx.caps.has_lid_dn else ""
         chat_archived_col = "COALESCE(c.archived, 0)" if ctx.caps.has_chat_archived else "0"
-        rows = conn.execute(f"""
-            SELECT
-                c._id                                               AS chat_row_id,
-                {chat_archived_col}                                 AS is_archived,
-                CASE WHEN {is_group_chat} THEN CAST(c._id AS TEXT)
+        if ctx.caps.managed_android:
+            key = contact_value("c.jid_row_id", "chat_key")
+            id_expr = f"CASE WHEN {is_group_chat} THEN CAST(c._id AS TEXT) ELSE COALESCE({key}, 'chat:' || c._id) END"
+            phone_number_expr = f"CASE WHEN {is_group_chat} THEN '' ELSE COALESCE('+' || {contact_value('c.jid_row_id', 'phone')}, '') END"
+            display_name_expr = f"CASE WHEN {is_group_chat} THEN COALESCE(NULLIF(c.subject,''),NULLIF(grp.subject,''),'Unknown Group') ELSE COALESCE({contact_value('c.jid_row_id')},'Unknown Contact') END"
+            last_msg_sender_expr = sender_name_sql(
+                "m.sender_jid_row_id", "c.jid_row_id", is_group_chat, "m.from_me"
+            )
+        else:
+            id_expr = f"""CASE WHEN {is_group_chat} THEN CAST(c._id AS TEXT)
                      ELSE COALESCE(
                          {_clean_user_sql("j_chat_real.user")},
                          {_clean_user_sql("j_chat.user")},
                          CAST(c._id AS TEXT)
                      )
-                END                                                 AS id,
-                CASE WHEN {is_group_chat} THEN 'group'
-                     ELSE 'contact' END                            AS type,
-                CASE WHEN {is_group_chat} THEN ''
+                END"""
+            phone_number_expr = f"""CASE WHEN {is_group_chat} THEN ''
                      ELSE COALESCE(
                          {_clean_user_sql("j_chat_real.user")},
                          {_clean_user_sql("j_chat.user")},
                          ''
                      )
-                END                                                 AS phone_number,
-                COALESCE(
+                END"""
+            display_name_expr = f"""COALESCE(
                     NULLIF(c.subject, ''),
                     NULLIF(grp.subject, ''),
                     NULLIF(con.display_name, ''),
@@ -160,7 +207,24 @@ def api_chats():
                     CASE WHEN j_chat_real.user IS NOT NULL THEN '+' || {_clean_user_sql("j_chat_real.user")} END,
                     CASE WHEN NOT ({j_c_is_lid}) AND j_chat.user IS NOT NULL THEN '+' || {_clean_user_sql("j_chat.user")} END,
                     'Unknown Contact (' || c._id || ')'
-                )                                                   AS display_name,
+                )"""
+            last_msg_sender_expr = f"""COALESCE(
+                    NULLIF(con_s.display_name, ''),
+                    CASE WHEN COALESCE(j_s_real.user, CASE WHEN NOT ({j_s_is_lid}) THEN j_s.user END) = '0' THEN 'WhatsApp' END,
+                    CASE WHEN j_s_real.user IS NOT NULL THEN '+' || {_clean_user_sql("j_s_real.user")} END,
+                    {ldn_s_arm}
+                    CASE WHEN NOT ({j_s_is_lid}) AND j_s.user IS NOT NULL THEN '+' || {_clean_user_sql("j_s.user")} END,
+                    ''
+                )"""
+        rows = conn.execute(f"""
+            SELECT
+                c._id                                               AS chat_row_id,
+                {chat_archived_col}                                 AS is_archived,
+                {id_expr}                                                 AS id,
+                CASE WHEN {is_group_chat} THEN 'group'
+                     ELSE 'contact' END                            AS type,
+                {phone_number_expr}                                                 AS phone_number,
+                {display_name_expr}                                                   AS display_name,
                 COALESCE(
                     m.timestamp,
                     NULLIF(c.sort_timestamp, 0),
@@ -173,14 +237,7 @@ def api_chats():
                 mm.file_path                                        AS last_msg_media_path,
                 {ms_chat_col}                                       AS last_msg_action_type,
                 ''                                                  AS last_msg_participant_name,
-                COALESCE(
-                    NULLIF(con_s.display_name, ''),
-                    CASE WHEN COALESCE(j_s_real.user, CASE WHEN NOT ({j_s_is_lid}) THEN j_s.user END) = '0' THEN 'WhatsApp' END,
-                    CASE WHEN j_s_real.user IS NOT NULL THEN '+' || {_clean_user_sql("j_s_real.user")} END,
-                    {ldn_s_arm}
-                    CASE WHEN NOT ({j_s_is_lid}) AND j_s.user IS NOT NULL THEN '+' || {_clean_user_sql("j_s.user")} END,
-                    ''
-                )                                                   AS last_msg_sender
+                {last_msg_sender_expr}                                                   AS last_msg_sender
             FROM chat c
             LEFT JOIN jid j_chat ON j_chat._id = c.jid_row_id
             LEFT JOIN _jid_map_resolved jm_chat ON jm_chat.lid_row_id = c.jid_row_id
@@ -219,9 +276,9 @@ def api_chats():
             )
             ORDER BY newest_ts DESC
         """).fetchall()
-        deduped_chats: dict[str, dict] = {}
+        deduped_chats: dict[tuple[str, str], dict] = {}
         for r in rows:
-            cid = r["id"]
+            cid = (r["type"], r["id"])
             r_dict = dict(r)
             if cid in deduped_chats:
                 if r_dict.get("is_archived"):
@@ -815,7 +872,7 @@ def api_chats():
         result.append(d)
     pres = ctx.get_preserved()
     if pres is not None:
-        result = _merge_preserved_chats(result, pres, ctx.get_archive())
+        result = _merge_preserved_chats(result, pres, ctx.get_archive(), live_conn=ctx.get_wa())
     else:
         for c in result:
             c.setdefault("is_preserved_only", False)
@@ -907,7 +964,14 @@ def api_chat_info():
             )
             extra = ctx.queries.android_filter
 
-            if chat_type == "contact":
+            if chat_type == "contact" and ctx.caps.managed_android:
+                contact = conn.execute(
+                    "SELECT phone,display_name FROM _managed_contacts WHERE chat_key=? LIMIT 1",
+                    (chat_id,),
+                ).fetchone()
+                number = (contact["phone"] or "") if contact else ""
+                display_name = contact["display_name"] if contact else "Unknown Contact"
+            elif chat_type == "contact":
                 row = conn.execute(
                     """
                     SELECT COALESCE(j_real.user, j.user) AS user
@@ -951,11 +1015,21 @@ def api_chat_info():
                 ).fetchall()
                 top_senders = [{"name": r["sndr"], "count": r["cnt"]} for r in top_rows]
 
-                grp_row = conn.execute(
-                    "SELECT COALESCE(NULLIF(grp.subject,''), grp.folder) AS name"
-                    " FROM arch.groups grp WHERE grp.chat_row_id = ?",
-                    (chat_id,),
-                ).fetchone()
+                if ctx.caps.managed_android:
+                    grp_row = conn.execute(
+                        """
+                        SELECT COALESCE(NULLIF(c.subject,''), NULLIF(grp.subject,''),'Unknown Group') AS name
+                        FROM chat c LEFT JOIN arch.groups grp ON grp.chat_row_id=CAST(c._id AS TEXT)
+                        WHERE c._id=?
+                    """,
+                        (chat_id,),
+                    ).fetchone()
+                else:
+                    grp_row = conn.execute(
+                        "SELECT COALESCE(NULLIF(grp.subject,''), grp.folder) AS name"
+                        " FROM arch.groups grp WHERE grp.chat_row_id = ?",
+                        (chat_id,),
+                    ).fetchone()
                 display_name = grp_row["name"] if grp_row else None
 
                 try:
@@ -1030,16 +1104,21 @@ def api_chat_info():
                         else ""
                     )
 
-                    cre_row = conn.execute(
-                        f"""
-                        SELECT c.created_timestamp,
-                               {creator_expr} AS creator,
-                               COALESCE(
+                    if ctx.caps.managed_android:
+                        creator_expr = contact_value("m.sender_jid_row_id", "phone")
+                        creator_name_expr = contact_value("m.sender_jid_row_id")
+                    else:
+                        creator_name_expr = f"""COALESCE(
                                    NULLIF(con.display_name, ''),
                                    CASE WHEN {creator_expr} IS NOT NULL THEN '+' || {creator_expr} END,
                                    {ldn_creator_arm}
                                    ''
-                               ) AS creator_name
+                               )"""
+                    cre_row = conn.execute(
+                        f"""
+                        SELECT c.created_timestamp,
+                               {creator_expr} AS creator,
+                               {creator_name_expr} AS creator_name
                         FROM chat c
                         LEFT JOIN message m
                                ON m.chat_row_id = c._id
@@ -1253,15 +1332,22 @@ def api_chat_info():
     pres = ctx.get_preserved()
     if pres is not None:
         try:
+            identity_column = "chat_jid," if ctx.caps.managed_android else ""
             pc_row = pres.execute(
-                """
-                SELECT subject, description, created_ts, creator_jid, oldest_ts, newest_ts, msg_count, members_json
+                f"""
+                SELECT {identity_column} subject, description, created_ts, creator_jid, oldest_ts, newest_ts, msg_count, members_json
                 FROM preserved_chats
                 WHERE chat_id = ? AND chat_type = ?
                 """,
                 (chat_id, chat_type),
             ).fetchone()
             if pc_row:
+                if ctx.caps.managed_android and chat_type == "contact":
+                    retained_jid = pc_row["chat_jid"]
+                    if retained_jid:
+                        display_name, number = _retained_contact_labels(conn, [retained_jid])[
+                            retained_jid
+                        ]
                 if not display_name and pc_row["subject"]:
                     display_name = pc_row["subject"]
                 if not description and pc_row["description"]:
@@ -1407,6 +1493,11 @@ def api_chat_info_media_size():
     conn = ctx.get_wa()
     prefix = None
 
+    sample_media_join = (
+        "JOIN arch.offline_current_attachments ac ON ac.message_row_id=m._id"
+        if ctx.caps.has_managed_attachments
+        else "JOIN message_media mm ON mm.message_row_id=m._id JOIN arch.archive_copies ac ON ac.original_path=mm.file_path"
+    )
     archive_conn = sqlite3.connect(str(ctx.archive_db_path), timeout=5.0)
     archive_conn.row_factory = sqlite3.Row
     try:
@@ -1492,8 +1583,7 @@ def api_chat_info_media_size():
                             f"""
                             SELECT ac.archive_path
                             FROM message m
-                            JOIN message_media mm ON mm.message_row_id = m._id
-                            JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
+                            {sample_media_join}
                             WHERE m.chat_row_id IN (
                                 SELECT c._id FROM chat c
                                 LEFT JOIN jid j_chat ON j_chat._id = c.jid_row_id
@@ -1545,11 +1635,10 @@ def api_chat_info_media_size():
                     ).fetchone()
                 else:
                     sample = conn.execute(
-                        """
+                        f"""
                         SELECT ac.archive_path
                         FROM message m
-                        JOIN message_media mm ON mm.message_row_id = m._id
-                        JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
+                        {sample_media_join}
                         WHERE m.chat_row_id = CAST(? AS INTEGER) AND ac.archive_path IS NOT NULL
                         LIMIT 1
                         """,
@@ -1585,7 +1674,22 @@ def api_chat_info_media_size():
         paths_missing = []
         total_bytes = 0
 
-        if has_size_col:
+        if ctx.caps.has_managed_attachments:
+            # Historical slots and pre-migration archive copies can share a destination.
+            # Use the confirmed destination size. Stat an old, unbound path once if needed.
+            sizes = archive_conn.execute(
+                f"""SELECT archive_path, MAX(size) FROM (
+                    SELECT ac.archive_path, ac.size FROM offline_attachment_paths ac WHERE {range_pred}
+                    UNION ALL SELECT ac.archive_path, NULL FROM archive_copies ac WHERE {range_pred}
+                ) GROUP BY archive_path""",
+                range_params * 2,
+            )
+            for path, size in sizes:
+                if size is None:
+                    paths_missing.append(path)
+                else:
+                    total_bytes += size
+        elif has_size_col:
             stat_row = archive_conn.execute(
                 f"""
                 SELECT
@@ -1627,7 +1731,8 @@ def api_chat_info_media_size():
     for p in paths_missing:
         full = ctx.output_root / p
         try:
-            total_bytes += full.stat().st_size
+            if collection_media_path_allowed(ctx, full):
+                total_bytes += full.stat().st_size
         except OSError:
             pass
     return jsonify({"bytes": total_bytes})

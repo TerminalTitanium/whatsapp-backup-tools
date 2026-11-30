@@ -12,7 +12,7 @@ function renderMedia(msg) {
     const wrap = document.createElement('div');
     wrap.className = 'msg-media';
     const path = msg.archive_path;
-    const src = MEDIA + path;
+    const src = mediaUrl(path);
     const mt = msg.media_type;
 
     const ratio = _extractMsgAspectRatio(msg);
@@ -76,7 +76,7 @@ function renderMedia(msg) {
           if (!liveVid) {
             liveVid = document.createElement('video');
             liveVid.className = 'live-photo-video';
-            liveVid.src = MEDIA + msg.live_photo_path;
+            liveVid.src = mediaUrl(msg.live_photo_path);
             liveVid.muted = true;
             liveVid.loop = true;
             liveVid.playsInline = true;

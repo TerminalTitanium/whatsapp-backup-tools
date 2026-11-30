@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import threading
-
 from flask import Blueprint, jsonify, request
 
 from ..context import get_viewer_context
@@ -70,7 +68,7 @@ def api_index_all():
         ctx.bulk_index_state["running"] = True
         ctx.bulk_index_state["indexed_msgs"] = 0
         ctx.bulk_index_state["total_msgs"] = 0
-    threading.Thread(target=bg_index_all, args=(ctx,), daemon=True).start()
+    ctx.start_worker(bg_index_all, ctx)
     return jsonify({"ok": True})
 
 

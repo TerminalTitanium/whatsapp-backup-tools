@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request
 from ..context import get_viewer_context
 from ..db_cache import _find_ios_call_history_db, _find_ios_db
 from ..hydration import _hydrate_link_preview_rows, _hydrate_live_photos, _hydrate_mentions
+from ..preserved import refresh_preserved_senders
 from ..queries.calls import (
     _query_android_calls,
     _query_ios_calls,
@@ -55,7 +56,9 @@ def api_calls():
                 call_db_p, conn, filter_type, ctx.get_archive(), fetch_limit
             )
 
-    pres_calls = _query_preserved_calls(ctx.get_preserved(), filter_type, fetch_limit)
+    pres_calls = _query_preserved_calls(
+        ctx.get_preserved(), filter_type, fetch_limit, live_conn=conn
+    )
 
     merged: list[dict] = []
     seen_ids: set[str] = set()
@@ -114,7 +117,7 @@ def api_starred():
     elif conn is not None and ctx.source_type == "ios":
         live_starred = _query_ios_starred(conn, None, ctx.get_archive(), fetch_limit)
 
-    pres_starred = _query_preserved_starred(ctx.get_preserved(), None, fetch_limit)
+    pres_starred = _query_preserved_starred(ctx.get_preserved(), None, fetch_limit, live_conn=conn)
 
     merged: list[dict] = []
     seen_ids: set[int] = set()
@@ -179,7 +182,7 @@ def api_chat_starred(chat_id: str):
     elif conn is not None and ctx.source_type == "ios":
         live_starred = _query_ios_starred(conn, chat_id_clean, ctx.get_archive(), fetch_limit)
 
-    pres_starred = _query_preserved_starred(pres, chat_id_clean, fetch_limit)
+    pres_starred = _query_preserved_starred(pres, chat_id_clean, fetch_limit, live_conn=conn)
 
     merged: list[dict] = []
     seen_ids: set[int] = set()
@@ -237,7 +240,7 @@ def api_chat_pinned(chat_id: str):
         )
         live_pins = _query_ios_pinned(conn, ext_db_p, chat_id_clean, ctx.get_archive())
 
-    pres_pins = _query_preserved_pinned(ctx.get_preserved(), chat_id_clean)
+    pres_pins = _query_preserved_pinned(ctx.get_preserved(), chat_id_clean, live_conn=conn)
 
     merged: list[dict] = []
     seen_ids: set[int] = set()
@@ -362,6 +365,7 @@ def api_search():
                 d.pop("participant_name", None)
                 d.pop("source_platform", None)
                 pres_results.append(d)
+            refresh_preserved_senders(pres_results, wa)
             _hydrate_mentions(pres_results, ctx.source_type, wa, pres)
             results.extend(pres_results)
 

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 520" role="img" aria-labelledby="title desc">
+  <title id="title">Managed archive workflow</title>
+  <desc id="desc">Retained Android snapshots and optional verified Mac attachments or avatars feed independent offline archives for accounts A and B. A separate iPhone local backup beta may produce a standalone archive. One local Viewer can switch configured archive roots without mixing accounts.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#52786d"/>
+    </marker>
+    <style>
+      text{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#213d35}
+      .heading{font-size:28px;font-weight:700}
+      .kicker{font-size:12px;letter-spacing:1.6px;font-weight:700;fill:#4f756a}
+      .label{font-size:17px;font-weight:650}
+      .note{font-size:14px;fill:#44675d}
+      .arrow{fill:none;stroke:#52786d;stroke-width:2.2;marker-end:url(#arrow)}
+      .divider{stroke:#d2e1dc;stroke-width:1.2;stroke-dasharray:6 6}
+    </style>
+  </defs>
+  <rect width="1080" height="520" rx="18" fill="#f1f7f4"/>
+  <text x="32" y="45" class="heading">Capture once. Keep accounts separate.</text>
+  <text x="32" y="70" class="note">Retained sources support offline updates and replay; each archive keeps its own data.</text>
+  <text x="32" y="110" class="kicker">LOCAL SOURCES</text>
+  <text x="398" y="110" class="kicker">INDEPENDENT ARCHIVES</text>
+  <text x="812" y="110" class="kicker">LOCAL VIEWER</text>
+
+  <rect x="32" y="130" width="290" height="120" rx="12" fill="#fff" stroke="#88afa0"/>
+  <text x="51" y="160" class="label">Android device capture</text>
+  <text x="51" y="184" class="note">Dated database snapshots</text>
+  <text x="51" y="205" class="note">Contacts and cumulative media</text>
+  <text x="51" y="226" class="note">Retained for offline use</text>
+
+  <rect x="32" y="268" width="290" height="98" rx="12" fill="#e8f0ed" stroke="#9fbcb1"/>
+  <text x="51" y="297" class="label">Optional Mac inputs</text>
+  <text x="51" y="322" class="note">Verified attachments / avatars</text>
+  <text x="51" y="344" class="note">Confirmed account associations</text>
+
+  <rect x="398" y="130" width="304" height="112" rx="12" fill="#d8ede4" stroke="#67a18c"/>
+  <text x="417" y="160" class="label">Managed archive A</text>
+  <text x="417" y="185" class="note">Own database, media and index</text>
+  <text x="417" y="207" class="note">Receipts and attachment reports</text>
+  <rect x="398" y="254" width="304" height="112" rx="12" fill="#d8ede4" stroke="#67a18c"/>
+  <text x="417" y="284" class="label">Managed archive B</text>
+  <text x="417" y="309" class="note">Own database, media and index</text>
+  <text x="417" y="331" class="note">Receipts and attachment reports</text>
+
+  <path d="M322 176 H398" class="arrow"/>
+  <path d="M322 208 H354 V278 H398" class="arrow"/>
+  <path d="M322 296 H374 V220 H398" class="arrow"/>
+  <path d="M322 332 H398" class="arrow"/>
+
+  <line x1="32" y1="389" x2="702" y2="389" class="divider"/>
+  <rect x="32" y="412" width="290" height="78" rx="12" fill="#fff" stroke="#b0bdb7" stroke-dasharray="5 4"/>
+  <text x="51" y="440" class="label">iPhone local backup · beta</text>
+  <text x="51" y="464" class="note">Read-only compatibility check</text>
+  <rect x="398" y="412" width="304" height="78" rx="12" fill="#fff" stroke="#b0bdb7" stroke-dasharray="5 4"/>
+  <text x="417" y="440" class="label">Standalone iOS archive</text>
+  <text x="417" y="464" class="note">Real-device extraction unverified</text>
+  <path d="M322 450 H398" class="arrow" stroke-dasharray="5 4"/>
+
+  <rect x="812" y="130" width="236" height="360" rx="12" fill="#fff" stroke="#67a18c"/>
+  <text x="831" y="160" class="label">One Viewer</text>
+  <text x="831" y="182" class="note">Choose a configured root</text>
+  <rect x="831" y="202" width="198" height="44" rx="8" fill="#d8ede4"/>
+  <text x="845" y="229" class="label">Archive A</text>
+  <path d="M1016 221 l-6 6 -6 -6" fill="none" stroke="#356c5b" stroke-width="1.6"/>
+  <rect x="831" y="254" width="198" height="44" rx="8" fill="#eef3f0"/>
+  <text x="845" y="281" class="note">Archive B</text>
+  <rect x="831" y="306" width="198" height="44" rx="8" fill="#eef3f0"/>
+  <text x="845" y="333" class="note">Standalone iOS</text>
+  <line x1="831" y1="370" x2="1029" y2="370" class="divider"/>
+  <text x="831" y="397" class="label">Search and browse</text>
+  <text x="831" y="421" class="note">Independent media, chats</text>
+  <text x="831" y="441" class="note">and Viewer settings</text>
+
+  <path d="M702 186 H760 V224 H812" class="arrow"/>
+  <path d="M702 310 H760 V276 H812" class="arrow"/>
+  <path d="M702 451 H780 V328 H812" class="arrow" stroke-dasharray="5 4"/>
+</svg>

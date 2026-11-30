@@ -1,6 +1,6 @@
 [project]
 name = "whatsapp-backup-tools"
-version = "0.80"
+version = "0.80+terminaltitanium.1"
 description = "Archive and browse your WhatsApp data offline. Archive media from Android and iOS backups into a structured folder hierarchy. View chats in a WebUI that mirrors WhatsApp Web."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,6 +30,7 @@ dependencies = [
     "wa-crypt-tools",
     "iphone-backup-decrypt",
     "cryptography",
+    "Pillow",
 ]
 
 [project.optional-dependencies]
@@ -49,10 +50,10 @@ all = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/auanasgheps/whatsapp-backup-tools"
-Documentation = "https://github.com/auanasgheps/whatsapp-backup-tools#readme"
-Repository = "https://github.com/auanasgheps/whatsapp-backup-tools"
-Issues = "https://github.com/auanasgheps/whatsapp-backup-tools/issues"
+Homepage = "https://github.com/TerminalTitanium/whatsapp-backup-tools"
+Documentation = "https://github.com/TerminalTitanium/whatsapp-backup-tools#readme"
+Repository = "https://github.com/TerminalTitanium/whatsapp-backup-tools"
+Issues = "https://github.com/TerminalTitanium/whatsapp-backup-tools/issues"
 
 [project.scripts]
 wab-archiver = "wab_archiver.__main__:main"

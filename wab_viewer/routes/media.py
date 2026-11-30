@@ -23,6 +23,7 @@ from ..chat_viewer.template import HTML_TEMPLATE
 from ..context import (
     _ALLOWED_MEDIA_CONTAINERS,
     _discover_allowed_media_roots,
+    collection_media_path_allowed,
     get_version,
     get_viewer_context,
 )
@@ -39,13 +40,32 @@ from ..preserved import (
 from ..queries.sql_builder import (
     _ANDROID_HD_DEDUP_CLAUSE,
     _IOS_HD_DEDUP_CLAUSE,
+    _MEDIA_TYPE_EXPR,
     _ios_chat_filter,
     _resolve_android_chat_filter,
+    android_attachment_joins,
 )
 
 bp = Blueprint("media", __name__)
 _CHAT_VIEWER_DIR = Path(__file__).resolve().parents[1] / "chat_viewer"
 _NON_GALLERY_TYPES = ("text", "service", "deleted", "poll", "location", "live_location")
+
+
+def _gallery_page_with_preserved(live, preserved, include_timestamp_peers):
+    by_message = {}
+    for item in preserved:
+        by_message.setdefault(item["msg_id"], []).append(item)
+    merged = _merge_messages(
+        live,
+        [items[0] for items in by_message.values()],
+        descending=True,
+        limit=len(live) + len(by_message),
+    )
+    rows = [item for row in merged for item in by_message.get(row["msg_id"], [row])]
+    if include_timestamp_peers and len(rows) > GALLERY_PAGE_SIZE:
+        boundary = rows[GALLERY_PAGE_SIZE - 1]["timestamp_ms"]
+        return [r for r in rows if r["timestamp_ms"] >= boundary]
+    return rows[:GALLERY_PAGE_SIZE]
 
 
 @bp.route("/api/media")
@@ -59,7 +79,11 @@ def api_media():
     conn = ctx.get_wa()
     if conn is None:
         return jsonify([])
-    select = ctx.queries.android_select if ctx.source_type == "android" else ctx.queries.ios_select
+    select = (
+        ctx.queries.android_gallery_select
+        if ctx.source_type == "android"
+        else ctx.queries.ios_select
+    )
     extra = ctx.queries.android_filter if ctx.source_type == "android" else ctx.queries.ios_filter
     if ctx.source_type == "android":
         chat_pred, chat_params = _resolve_android_chat_filter(
@@ -160,6 +184,9 @@ def api_media():
     if not cand_clauses:
         return jsonify([])
 
+    if ctx.caps.has_managed_attachments:
+        # An extended slot can have a different type from the message's primary media.
+        cand_clauses.append("ac.message_row_id IS NOT NULL")
     cand_pred = " OR ".join(cand_clauses)
 
     if has_all:
@@ -213,48 +240,56 @@ def api_media():
         archived_clause = "AND ac.archive_path IS NOT NULL" if is_archived_only else ""
 
         # Stage 1: Fast candidate ID selection (scans indexed table with limit)
-        stage1_sql = f"""
+        candidate_sql = f"""
             {id_select}
-            WHERE {chat_pred} {extra} {hd_dedup_clause} {archived_clause} AND ({cand_pred}) {batch_ts_clause}
-            ORDER BY {ts_col} DESC
-            LIMIT ?
+            WHERE {chat_pred} {extra} {hd_dedup_clause} {archived_clause} AND ({cand_pred})
         """
+        stage1_sql = f"{candidate_sql} {batch_ts_clause} ORDER BY {ts_col} DESC LIMIT ?"
         id_rows = conn.execute(stage1_sql, batch_params + [batch_limit]).fetchall()
         if not id_rows:
             break
-        cand_ids = [r[0] for r in id_rows]
+        if ctx.caps.has_managed_attachments and len(id_rows) == batch_limit:
+            # Include every message at the cursor's millisecond, even across a SQL limit.
+            id_filter = f"SELECT _id FROM ({candidate_sql} {batch_ts_clause} AND {ts_col} >= ?)"
+            id_params = [*batch_params, id_rows[-1][1]]
+        else:
+            id_params = [r[0] for r in id_rows]
+            id_filter = ", ".join("?" for _ in id_params)
 
         # Stage 2: Targeted hydration of selected IDs with full joins
-        ph = ", ".join("?" for _ in cand_ids)
         stage2_type_filter = (
             f"({type_filter}) AND archive_path IS NOT NULL" if is_archived_only else type_filter
         )
         stage2_sql = f"""
             SELECT * FROM (
                 {select}
-                WHERE {id_col} IN ({ph})
+                WHERE {id_col} IN ({id_filter})
             )
             WHERE {stage2_type_filter}
             ORDER BY timestamp_ms DESC
         """
-        raw_rows = [dict(r) for r in conn.execute(stage2_sql, cand_ids + type_params).fetchall()]
+        raw_rows = [dict(r) for r in conn.execute(stage2_sql, id_params + type_params).fetchall()]
         if raw_rows:
             _hydrate_quoted_rows(raw_rows, ctx.source_type, conn)
             _hydrate_link_preview_rows(raw_rows, ctx.source_type)
             _hydrate_live_photos(raw_rows, ctx.source_type, conn)
             for r in raw_rows:
                 mid = r.get("msg_id")
-                if mid and mid in seen_ids:
+                identity = (mid, r.get("attachment_kind"), r.get("attachment_row_id"))
+                if mid and identity in seen_ids:
                     continue
                 if r.get("is_live_photo_video"):
                     continue
                 if r.get("is_view_once") and not r.get("archive_path"):
                     continue
                 if mid:
-                    seen_ids.add(mid)
-                rows.append(r)
-                if len(rows) >= GALLERY_PAGE_SIZE:
+                    seen_ids.add(identity)
+                if len(rows) >= GALLERY_PAGE_SIZE and (
+                    not ctx.caps.has_managed_attachments
+                    or r["timestamp_ms"] != rows[-1]["timestamp_ms"]
+                ):
                     break
+                rows.append(r)
         if len(id_rows) < batch_limit:
             break
         last_ts = id_rows[-1][1]
@@ -266,48 +301,64 @@ def api_media():
     pres = ctx.get_preserved()
     if pres is not None:
         try:
-            pres_rows = _query_preserved_messages(
-                pres,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                before=int(before) if before else None,
-                after=None,
-                before_inclusive=False,
-                after_inclusive=False,
-                limit=GALLERY_PAGE_SIZE,
-            )
+            pres_before = int(before) if before else None
             filtered_pres = []
-            for pr in pres_rows:
-                if is_archived_only and not pr.get("archive_path"):
-                    continue
-                pt = pr.get("media_type")
-                if pt in _NON_GALLERY_TYPES:
-                    continue
-                if has_all:
-                    if pt in (
-                        "image",
-                        "video",
-                        "audio",
-                        "gif",
-                        "sticker",
-                        "document",
-                        "vcard",
-                        "link",
-                    ):
-                        filtered_pres.append(pr)
-                elif not types_set:
-                    if pt in ("image", "video", "audio", "gif", "sticker", "vcard"):
-                        filtered_pres.append(pr)
-                elif pt in types_set or (pt == "audio" and (has_voice or has_audio)):
-                    if has_voice and not has_audio and not pr.get("is_voice_note"):
-                        continue
-                    if has_audio and not has_voice and pr.get("is_voice_note"):
-                        continue
-                    filtered_pres.append(pr)
-            if filtered_pres:
-                rows = _merge_messages(
-                    rows, filtered_pres, descending=True, limit=GALLERY_PAGE_SIZE
+            live_rows = rows
+            while True:
+                pres_rows = _query_preserved_messages(
+                    pres,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    before=pres_before,
+                    after=None,
+                    before_inclusive=False,
+                    after_inclusive=False,
+                    limit=GALLERY_PAGE_SIZE,
+                    include_timestamp_peers=ctx.caps.has_managed_attachments,
+                    live_conn=ctx.get_wa(),
                 )
+                if not pres_rows:
+                    break
+                variants = (
+                    {**parent, **attachment}
+                    for parent in pres_rows
+                    for attachment in (parent.get("attachments") or [{}])
+                )
+                for pr in variants:
+                    if is_archived_only and not pr.get("archive_path"):
+                        continue
+                    pt = pr.get("media_type")
+                    if pt in _NON_GALLERY_TYPES:
+                        continue
+                    if has_all:
+                        if pt in (
+                            "image",
+                            "video",
+                            "audio",
+                            "gif",
+                            "sticker",
+                            "document",
+                            "vcard",
+                            "link",
+                        ):
+                            filtered_pres.append(pr)
+                    elif not types_set:
+                        if pt in ("image", "video", "audio", "gif", "sticker", "vcard"):
+                            filtered_pres.append(pr)
+                    elif pt in types_set or (pt == "audio" and (has_voice or has_audio)):
+                        if has_voice and not has_audio and not pr.get("is_voice_note"):
+                            continue
+                        if has_audio and not has_voice and pr.get("is_voice_note"):
+                            continue
+                        filtered_pres.append(pr)
+                rows = _gallery_page_with_preserved(
+                    live_rows, filtered_pres, ctx.caps.has_managed_attachments
+                )
+                pres_before = pres_rows[-1]["timestamp_ms"]
+                if len(pres_rows) < GALLERY_PAGE_SIZE or (
+                    len(rows) >= GALLERY_PAGE_SIZE and pres_before <= rows[-1]["timestamp_ms"]
+                ):
+                    break
         except Exception:
             pass
 
@@ -455,10 +506,16 @@ def api_media_count():
             if has_msg_assoc
             else ""
         )
+        extended_type = (
+            "WHEN ac.kind='extended' THEN " + _MEDIA_TYPE_EXPR.format(col="ac.original_path")
+            if ctx.caps.has_managed_attachments
+            else ""
+        )
         sql_media = f"""
             SELECT
                 CASE
                     WHEN m.message_type IN (15, 64) OR {mrev_pred} THEN 'deleted'
+                    {extended_type}
                     WHEN m.message_type IN (1, 42) THEN 'image'
                     WHEN {ctx.queries.android_gif_cond} THEN 'gif'
                     WHEN m.message_type IN (3, 28, 43, 81) THEN 'video'
@@ -473,10 +530,9 @@ def api_media_count():
                 CASE WHEN ac.archive_path IS NOT NULL AND ac.archive_path != '' THEN 1 ELSE 0 END AS is_arch,
                 COUNT(*) as cnt
             FROM message m
-            LEFT JOIN message_media mm ON mm.message_row_id = m._id
+            {android_attachment_joins(ctx.caps.has_managed_attachments)}
             {mvom_join}
             {mrev_join}
-            LEFT JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
             WHERE {chat_pred} {hd_dedup_clause} {motion_photo_clause}
               AND m.message_type NOT IN (0, 7)
             GROUP BY m_type, is_vo, is_arch
@@ -570,6 +626,17 @@ def api_media_count():
         try:
             type_clause = " AND chat_type = ?" if chat_type else ""
             type_params = [chat_type] if chat_type else []
+            preserved_source = "preserved_messages"
+            if ctx.caps.has_managed_attachments:
+                preserved_source = """(
+                    SELECT p.chat_id, p.chat_type, p.is_view_once, p.original_path,
+                           COALESCE(json_extract(item.value, '$.media_type'), p.media_type) AS media_type,
+                           CASE WHEN item.value IS NULL THEN p.archive_path
+                                ELSE json_extract(item.value, '$.archive_path') END AS archive_path
+                    FROM preserved_messages p LEFT JOIN json_each(
+                        CASE WHEN json_valid(p.service_metadata) THEN p.service_metadata END,
+                        '$.attachments') item
+                )"""
             sql_pres = f"""
                 SELECT
                     media_type,
@@ -583,7 +650,7 @@ def api_media_count():
                     CASE WHEN archive_path IS NOT NULL AND archive_path != '' THEN 1 ELSE 0 END AS is_arch,
                     COALESCE(is_view_once, 0) AS is_vo,
                     COUNT(*) as cnt
-                FROM preserved_messages
+                FROM {preserved_source}
                 WHERE chat_id = ?{type_clause}
                 GROUP BY media_type, is_vn, is_arch, is_vo
             """
@@ -616,6 +683,8 @@ def serve_media(p):
     ctx = get_viewer_context()
     try:
         safe = (ctx.output_root / p).resolve()
+        if not collection_media_path_allowed(ctx, safe):
+            return "Forbidden", 403
         allowed_roots = getattr(ctx, "allowed_media_roots", None)
         if allowed_roots is None:
             allowed_roots = _discover_allowed_media_roots(ctx.output_root)
@@ -704,7 +773,7 @@ def api_thumbnail(msg_id):
             if row:
                 if "archive_path" in pres_cols and row["archive_path"]:
                     cand = (ctx.output_root / row["archive_path"]).resolve()
-                    if cand.exists():
+                    if cand.exists() and collection_media_path_allowed(ctx, cand):
                         try:
                             data = cand.read_bytes()
                             if data:
@@ -1049,7 +1118,7 @@ def api_thumbnail(msg_id):
                         cand_paths.append((ctx.output_root / app_domain / thumb_path).resolve())
 
                     for cand in cand_paths:
-                        if cand.exists():
+                        if cand.exists() and collection_media_path_allowed(ctx, cand):
                             try:
                                 thumb_bytes = cand.read_bytes()
                                 if thumb_bytes:
@@ -1070,7 +1139,7 @@ def api_thumbnail(msg_id):
                             ).fetchone()
                             if ac_row and ac_row["archive_path"]:
                                 cand_ac = (ctx.output_root / ac_row["archive_path"]).resolve()
-                                if cand_ac.exists():
+                                if cand_ac.exists() and collection_media_path_allowed(ctx, cand_ac):
                                     try:
                                         thumb_bytes = cand_ac.read_bytes()
                                     except OSError:
@@ -1228,4 +1297,7 @@ def index():
         version=get_version(),
         platform_name=p_name,
         schema_alert=current_app.config.get("SCHEMA_ALERT"),
+        archives=current_app.config.get("ARCHIVE_COLLECTION"),
+        active_archive=current_app.config.get("ACTIVE_ARCHIVE"),
+        source_history=current_app.config.get("SOURCE_HISTORY"),
     )

@@ -1,4 +1,10 @@
-function renderGalleryItem(msg) {
+function galleryItemKey(msg) {
+    const kind = msg.attachment_kind || msg.kind;
+    return JSON.stringify([msg.msg_id || msg.id, kind || '', msg.attachment_row_id ?? msg.media_row_id ?? '',
+      kind || msg.attachments?.length ? (msg.archive_path || msg.original_path || msg.media_name) : '']);
+  }
+
+  function renderGalleryItem(msg) {
     const cell = document.createElement('div');
     cell.className = 'gallery-item';
     cell._msg = msg;
@@ -8,6 +14,7 @@ function renderGalleryItem(msg) {
     cell.dataset.ts = String(msg.timestamp_ms || 0);
     if (msg.msg_id || msg.id) {
       cell.dataset.msgId = String(msg.msg_id || msg.id);
+      cell.dataset.galleryKey = galleryItemKey(msg);
     }
 
     const isPtv = msg.is_video_note || isVideoNote(msg);
@@ -68,7 +75,7 @@ function renderGalleryItem(msg) {
       return cell;
     }
 
-    const src = MEDIA + msg.archive_path;
+    const src = mediaUrl(msg.archive_path);
 
     if (mt === 'image' || mt === 'sticker') {
       cell.dataset.src = src;
@@ -370,7 +377,7 @@ function renderGalleryItem(msg) {
       for (const msg of items) {
         const msgId = msg.msg_id || msg.id;
         if (msgId) {
-          const existing = grid.querySelector(`.gallery-item[data-msg-id="${msgId}"]`);
+          const existing = grid.querySelector(`.gallery-item[data-gallery-key="${CSS.escape(galleryItemKey(msg))}"]`);
           if (existing) {
             if (!msg._prepopulated && existing.dataset.prepopulated === 'true') {
               delete existing.dataset.prepopulated;
@@ -438,7 +445,7 @@ function renderGalleryItem(msg) {
     const isPrepopulated = Boolean(msg && msg._prepopulated);
     const msgId = msg.msg_id || msg.id;
     if (msgId) {
-      const existing = grid.querySelector(`.gallery-item[data-msg-id="${msgId}"]`);
+      const existing = grid.querySelector(`.gallery-item[data-gallery-key="${CSS.escape(galleryItemKey(msg))}"]`);
       if (existing) {
         if (!isPrepopulated && existing.dataset.prepopulated === 'true') {
           delete existing.dataset.prepopulated;

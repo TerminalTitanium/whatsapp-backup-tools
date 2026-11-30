@@ -7,10 +7,35 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..db_cache import _ensure_jid_map_resolved
+from ..db_cache import _ensure_jid_map_resolved, get_archive_db_path
+from ..managed_contacts import contact_value, has_managed_contacts, sender_name_sql
 
 if TYPE_CHECKING:
     from ..context import QuerySet, SchemaCapabilities
+
+
+def android_attachment_joins(managed: bool, *, representative: bool = False) -> str:
+    if not managed:
+        return """
+            LEFT JOIN message_media mm ON mm.message_row_id = m._id
+            LEFT JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
+        """
+    slot = (
+        """
+        AND (ac.kind, ac.media_row_id) = (
+            SELECT a.kind, a.media_row_id FROM arch.offline_current_attachments a
+            WHERE a.message_row_id = m._id
+            ORDER BY a.archive_path IS NULL, (a.kind != 'media'), a.kind, a.media_row_id LIMIT 1
+        )
+    """
+        if representative
+        else ""
+    )
+    return f"""
+        LEFT JOIN arch.offline_current_attachments ac ON ac.message_row_id = m._id {slot}
+        LEFT JOIN message_media mm ON mm.message_row_id = m._id
+             AND (ac.kind IS NULL OR (ac.kind = 'media' AND mm.rowid = ac.media_row_id))
+    """
 
 
 def _clean_user_sql(col_expr: str) -> str:
@@ -27,11 +52,14 @@ def _clean_user_sql(col_expr: str) -> str:
     )
 
 
+# Evaluate the set of SD parents once per query. Some Android snapshots have
+# no index on message_association.parent_message_row_id; a correlated lookup
+# would scan all associations for every message in a chat's statistics.
 _ANDROID_HD_DEDUP_CLAUSE = """
-    AND NOT EXISTS (
-        SELECT 1 FROM message_association ma
+    AND m._id NOT IN (
+        SELECT ma.parent_message_row_id FROM message_association ma
         JOIN message_media mm_hd ON mm_hd.message_row_id = ma.child_message_row_id
-        WHERE ma.parent_message_row_id = m._id
+        WHERE ma.parent_message_row_id IS NOT NULL
           AND ma.association_type IN (12, 7)
           AND mm_hd.file_path IS NOT NULL
     )
@@ -130,6 +158,18 @@ def _resolve_android_chat_row_ids(
         )
         if not has_jmr:
             _ensure_jid_map_resolved(conn, None)
+        if has_managed_contacts(conn):
+            rows = conn.execute(
+                """
+                SELECT c._id FROM chat c
+                LEFT JOIN _managed_contacts i ON i.jid_row_id=c.jid_row_id
+                WHERE COALESCE(i.chat_key, 'chat:' || c._id)=? AND c.subject IS NULL
+                AND COALESCE(i.native_jid, '') NOT LIKE '%@g.us'
+            """,
+                (chat_id,),
+            ).fetchall()
+            cache[cache_key] = [r[0] for r in rows]
+            return cache[cache_key]
         rows = conn.execute(
             """
             SELECT c._id FROM chat c
@@ -170,6 +210,8 @@ def _resolve_android_chat_filter(
     if row_ids:
         placeholders = ",".join("?" * len(row_ids))
         return f"m.chat_row_id IN ({placeholders})", list(row_ids)
+    if has_managed_contacts(conn):
+        return "0", []
     return _android_chat_filter(chat_id, chat_type)
 
 
@@ -516,9 +558,8 @@ def detect_schema_capabilities(
     has_ext_thread_id_deleted = False
     if source_type == "android" and wa_db_path is not None:
         try:
-            tmp_chk = sqlite3.connect(wa_db_path)
-            has_android_hd = _check_android_hd_association(tmp_chk)
-            tmp_chk.close()
+            with contextlib.closing(sqlite3.connect(wa_db_path)) as tmp_chk:
+                has_android_hd = _check_android_hd_association(tmp_chk)
         except sqlite3.OperationalError:
             has_android_hd = False
     if source_type == "ios" and wa_db_path is not None:
@@ -528,8 +569,8 @@ def detect_schema_capabilities(
         has_ios_hd = _check_ios_hd_association(wa_db_path, ext_db_init)
         if ext_db_init and ext_db_init.is_file():
             try:
-                with sqlite3.connect(
-                    f"file:{ext_db_init.resolve().as_posix()}?mode=ro", uri=True
+                with contextlib.closing(
+                    sqlite3.connect(ext_db_init.resolve().as_uri() + "?mode=ro", uri=True)
                 ) as _ec:
                     has_tm = _ec.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_messages'"
@@ -789,7 +830,25 @@ def detect_schema_capabilities(
         if wa_db_path is not None
         else False
     )
+    index = get_archive_db_path(output_root)
+    has_managed_attachments = False
+    if source_type == "android" and index.is_file():
+        with contextlib.closing(
+            sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as archive:
+            has_managed_attachments = (
+                archive.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offline_current_attachments'"
+                ).fetchone()
+                is not None
+            )
     return SchemaCapabilities(
+        managed_android=bool(
+            source_type == "android"
+            and output_root
+            and (Path(output_root) / ".wab-import/state.json").is_file()
+        ),
+        has_managed_attachments=has_managed_attachments,
         has_android_hd=has_android_hd,
         has_ios_hd=has_ios_hd,
         has_ios_ext_pinned=has_ios_ext_pinned,
@@ -1639,14 +1698,46 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
         "    LEFT JOIN audio_data ad ON ad.message_row_id = m._id\n" if caps.has_audio_data else ""
     )
 
-    android_select = f"""
-    SELECT
-        m._id                                                        AS msg_id,
-        {stanza_col_android}                                         AS stanza_id,
-        {android_chat_id}                                           AS chat_id,
-        {android_chat_type}                                         AS chat_type,
-        COALESCE(m.timestamp, 0)                                     AS timestamp_ms,
-        COALESCE(
+    legacy_archive_join = f"""
+    LEFT JOIN arch.archive_copies ac ON ac.original_path IN (
+        COALESCE({android_file_path}, 'vcard:' || m._id),
+        REPLACE(COALESCE({android_file_path}, ''), '\\', '/'),
+        REPLACE(COALESCE({android_file_path}, ''), '/', '\\'),
+        CASE WHEN {android_file_path} LIKE 'WhatsApp/%' OR {android_file_path} LIKE 'WhatsApp\\%'
+             THEN SUBSTR(REPLACE({android_file_path}, '\\', '/'), 10) END,
+        CASE WHEN {android_file_path} LIKE 'WhatsApp/%' OR {android_file_path} LIKE 'WhatsApp\\%'
+             THEN REPLACE(SUBSTR(REPLACE({android_file_path}, '\\', '/'), 10), '/', '\\') END,
+        CASE WHEN {android_file_path} NOT LIKE 'WhatsApp/%' AND {android_file_path} NOT LIKE 'WhatsApp\\%' AND {android_file_path} IS NOT NULL
+             THEN 'WhatsApp/' || REPLACE({android_file_path}, '\\', '/') END,
+        CASE WHEN {android_file_path} NOT LIKE 'WhatsApp/%' AND {android_file_path} NOT LIKE 'WhatsApp\\%' AND {android_file_path} IS NOT NULL
+             THEN 'WhatsApp\\' || REPLACE({android_file_path}, '/', '\\') END
+    )
+    """
+    # One representative per message for timeline pagination; gallery rows retain every native attachment slot.
+    media_join = "LEFT JOIN message_media mm ON mm.message_row_id = m._id"
+    gallery_media_join = media_join
+    attachment_columns = ""
+    extended_type = ""
+    if caps.has_managed_attachments:
+        legacy_archive_join = ""
+        media_join = android_attachment_joins(True, representative=True)
+        gallery_media_join = android_attachment_joins(True)
+        if caps.has_message_media_map:
+            emd_join = "LEFT JOIN extended_media_data emd_map ON ac.kind = 'extended' AND emd_map.row_id = ac.media_row_id"
+        attachment_columns = "ac.kind AS attachment_kind, ac.media_row_id AS attachment_row_id,"
+        extended_type = "WHEN ac.kind = 'extended' THEN " + _MEDIA_TYPE_EXPR.format(
+            col="ac.original_path"
+        )
+
+    if caps.managed_android:
+        contact_key = contact_value("c.jid_row_id", "chat_key")
+        android_chat_id = f"CASE WHEN {is_group_chat_select} THEN CAST(c._id AS TEXT) ELSE COALESCE({contact_key}, 'chat:' || c._id) END"
+        sender_expr = sender_name_sql(
+            "m.sender_jid_row_id", "c.jid_row_id", is_group_chat_select, "m.from_me"
+        )
+        quoted_sender_expr = f"COALESCE({contact_value('mq.sender_jid_row_id')}, '')"
+    else:
+        sender_expr = f"""COALESCE(
             NULLIF(con_s.display_name, ''),
             NULLIF(con_s.folder, ''),
             CASE WHEN COALESCE(j2.user, CASE WHEN NOT ({j_is_lid}) THEN j.user END) = '0' THEN 'WhatsApp' END,
@@ -1654,13 +1745,30 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
             {ldn_sender_arm}
             CASE WHEN NOT ({j_is_lid}) AND j.user IS NOT NULL THEN '+' || {_clean_user_sql("j.user")} END,
             ''
-        )                                                            AS sender,
+        )"""
+        quoted_sender_expr = f"""COALESCE(
+                 NULLIF(con_sq.display_name, ''),
+                 NULLIF(con_sq.folder, ''),
+                 CASE WHEN jq2.user IS NOT NULL THEN '+' || {_clean_user_sql("jq2.user")} END,
+                 {ldn_quoted_sender_arm}
+                 CASE WHEN NOT ({jq_is_lid}) AND jq.user IS NOT NULL THEN '+' || {_clean_user_sql("jq.user")} END,
+                 '')"""
+
+    android_select = f"""
+    SELECT
+        m._id                                                        AS msg_id,
+        {stanza_col_android}                                         AS stanza_id,
+        {android_chat_id}                                           AS chat_id,
+        {android_chat_type}                                         AS chat_type,
+        COALESCE(m.timestamp, 0)                                     AS timestamp_ms,
+        {sender_expr}                                                            AS sender,
         m.from_me,
-        ac.archive_path,
+        ac.archive_path, {attachment_columns}
         CASE
             WHEN m.message_type IN (15, 64) OR {mrev_pred} THEN 'deleted'
             WHEN m.message_type = 7 AND ({ms_col} = 1 OR {ms_col} IS NULL) AND NOT ({is_group_chat_select}) THEN 'deleted'
             WHEN m.message_type = 7 THEN 'service'
+            {extended_type}
             WHEN m.message_type IN (4, 14) THEN 'vcard'
             WHEN m.message_type = 20 THEN 'sticker'
             WHEN {android_gif_cond} THEN 'gif'
@@ -1701,13 +1809,7 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
         )                                                            AS text_body,
         {quoted_text_expr}                                           AS quoted_text,
         CASE WHEN mq.from_me = 1 THEN 'You'
-             ELSE COALESCE(
-                 NULLIF(con_sq.display_name, ''),
-                 NULLIF(con_sq.folder, ''),
-                 CASE WHEN jq2.user IS NOT NULL THEN '+' || {_clean_user_sql("jq2.user")} END,
-                 {ldn_quoted_sender_arm}
-                 CASE WHEN NOT ({jq_is_lid}) AND jq.user IS NOT NULL THEN '+' || {_clean_user_sql("jq.user")} END,
-                 '') END                                             AS quoted_sender,
+             ELSE {quoted_sender_expr} END                                             AS quoted_sender,
         {quoted_ts_col}                                              AS quoted_ts,
         {quoted_msg_id_col}                                          AS quoted_msg_id,
         {quoted_stanza_id_col}                                       AS quoted_stanza_id,
@@ -1740,7 +1842,7 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
         {android_live_location_dur_col}                              AS live_location_share_duration,
         {android_waveform_col}                                       AS audio_waveform
     FROM message m
-    LEFT JOIN message_media mm ON mm.message_row_id = m._id
+    {media_join}
     {ad_join}{emd_join}{android_thumb_joins}{android_text_join}{android_loc_join}{mvom_join}    LEFT JOIN chat c ON c._id = m.chat_row_id
     LEFT JOIN jid j_chat ON j_chat._id = c.jid_row_id
     LEFT JOIN _jid_map_resolved jm_chat ON jm_chat.lid_row_id = c.jid_row_id
@@ -1757,34 +1859,14 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
     {edit_join}
     LEFT JOIN _contacts_resolved con_s  ON con_s.clean_number  = {_clean_user_sql("COALESCE(j2.user, j.user)")}
     LEFT JOIN _contacts_resolved con_sq ON con_sq.clean_number = {_clean_user_sql("COALESCE(jq2.user, jq.user)")}
-    LEFT JOIN arch.archive_copies ac ON ac.original_path IN (
-        COALESCE({android_file_path}, 'vcard:' || m._id),
-        REPLACE(COALESCE({android_file_path}, ''), '\\', '/'),
-        REPLACE(COALESCE({android_file_path}, ''), '/', '\\'),
-        CASE WHEN {android_file_path} LIKE 'WhatsApp/%' OR {android_file_path} LIKE 'WhatsApp\\%'
-             THEN SUBSTR(REPLACE({android_file_path}, '\\', '/'), 10) END,
-        CASE WHEN {android_file_path} LIKE 'WhatsApp/%' OR {android_file_path} LIKE 'WhatsApp\\%'
-             THEN REPLACE(SUBSTR(REPLACE({android_file_path}, '\\', '/'), 10), '/', '\\') END,
-        CASE WHEN {android_file_path} NOT LIKE 'WhatsApp/%' AND {android_file_path} NOT LIKE 'WhatsApp\\%' AND {android_file_path} IS NOT NULL
-             THEN 'WhatsApp/' || REPLACE({android_file_path}, '\\', '/') END,
-        CASE WHEN {android_file_path} NOT LIKE 'WhatsApp/%' AND {android_file_path} NOT LIKE 'WhatsApp\\%' AND {android_file_path} IS NOT NULL
-             THEN 'WhatsApp\\' || REPLACE({android_file_path}, '/', '\\') END
-    )
+    {legacy_archive_join}
     """
 
     android_stat_select = f"""
     SELECT
         m._id                                                        AS msg_id,
         COALESCE(m.timestamp, 0)                                     AS timestamp_ms,
-        COALESCE(
-            NULLIF(con_s.display_name, ''),
-            NULLIF(con_s.folder, ''),
-            CASE WHEN COALESCE(j2.user, CASE WHEN NOT ({j_is_lid}) THEN j.user END) = '0' THEN 'WhatsApp' END,
-            CASE WHEN j2.user IS NOT NULL THEN '+' || {_clean_user_sql("j2.user")} END,
-            {ldn_sender_arm}
-            CASE WHEN NOT ({j_is_lid}) AND j.user IS NOT NULL THEN '+' || {_clean_user_sql("j.user")} END,
-            ''
-        )                                                            AS sender,
+        {sender_expr}                                                            AS sender,
         m.from_me,
         CASE
             WHEN m.message_type = 7 AND NOT (({ms_col} = 1 OR {ms_col} IS NULL) AND NOT ({is_group_chat_select})) THEN 'service'
@@ -1823,12 +1905,11 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
     """
 
     android_media_id_select = f"""
-    SELECT m._id, {_ANDROID_TS} AS timestamp_ms
+    SELECT {"DISTINCT" if caps.has_managed_attachments else ""} m._id, {_ANDROID_TS} AS timestamp_ms
     FROM message m
-    LEFT JOIN message_media mm ON mm.message_row_id = m._id
+    {android_attachment_joins(caps.has_managed_attachments)}
     {mvom_join}
     {ms_join}
-    LEFT JOIN arch.archive_copies ac ON ac.original_path = mm.file_path
     """
 
     ios_media_id_select = f"""
@@ -1840,6 +1921,7 @@ def build_viewer_queries(caps: SchemaCapabilities, source_type: str | None) -> Q
 
     return QuerySet(
         android_select=android_select,
+        android_gallery_select=android_select.replace(media_join, gallery_media_join),
         android_stat_select=android_stat_select,
         android_stat_aggregate_select=android_stat_aggregate_select,
         android_filter=android_filter,

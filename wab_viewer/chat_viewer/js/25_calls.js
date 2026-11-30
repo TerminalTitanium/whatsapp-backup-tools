@@ -194,8 +194,7 @@
     const avatar = document.createElement('div');
     avatar.className = 'call-item-avatar';
     const avatarKey = call.caller_phone || call.caller_name || 'Call';
-    avatar.style.backgroundColor = getAvatarColor(avatarKey);
-    avatar.textContent = getInitials(callerName);
+    renderLocalAvatar(avatar, callerName, avatarKey, 'jid', call.avatar_jid);
     el.appendChild(avatar);
 
     const body = document.createElement('div');
@@ -295,8 +294,7 @@
 
     const avatarEl = document.getElementById('call-inspect-avatar');
     if (avatarEl) {
-      avatarEl.textContent = getInitials(call.caller_name || 'Call');
-      avatarEl.style.backgroundColor = getAvatarColor(call.caller_phone || call.caller_name || 'Call');
+      renderLocalAvatar(avatarEl, call.caller_name || 'Call', call.caller_phone || call.caller_name || 'Call', 'jid', call.avatar_jid);
     }
 
     const nameEl = document.getElementById('call-inspect-name');

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from shared import db
+from wab_archiver import increment_addons, increment_entities
 
 # ==============================================================================
 # increment_merger.py — WhatsApp Android Incremental Backup Merger
@@ -2189,13 +2190,15 @@ _SUPPORTED_ENTITY_TABLES: frozenset[str] = frozenset(
         "group_past_participant_user",
         "call_log",
         "call_log_participant_v2",
+        *increment_entities.PRIMARY_KEYS,
     }
 )
 
 
-def _entity_file_sort_key(filename: str) -> tuple[int, str]:
+def _entity_file_sort_key(filename: str) -> tuple[int, str, int, str]:
     table = filename.split("_modified_")[0].split("_deleted_")[0]
-    return (_ENTITY_TABLE_PRIORITY.get(table, 100), filename)
+    chunk = re.search(r"_(\d+)\.json$", filename)
+    return (_ENTITY_TABLE_PRIORITY.get(table, 100), table, int(chunk[1]) if chunk else 0, filename)
 
 
 def apply_entity_modifications(
@@ -2204,6 +2207,7 @@ def apply_entity_modifications(
     modified_json_path: str,
     logger: logging.Logger,
     jid_id_map: dict[int, int] | None = None,
+    entity_ids: increment_entities.ReplayIds | None = None,
 ) -> int:
     """Upsert modified rows from an entity JSON file into SQLite table."""
     if table_name not in _SUPPORTED_ENTITY_TABLES:
@@ -2224,6 +2228,8 @@ def apply_entity_modifications(
             rows = [data]
     elif isinstance(data, list):
         rows = data
+    elif table_name in increment_entities.PRIMARY_KEYS:
+        raise ValueError(f"Invalid modified entity records for {table_name}")
     else:
         return 0
 
@@ -2235,6 +2241,10 @@ def apply_entity_modifications(
             f"Table '{table_name}' does not exist in target database; skipping modification."
         )
         return 0
+
+    if table_name in increment_entities.PRIMARY_KEYS:
+        ids = entity_ids or increment_entities.ReplayIds.from_base(conn)
+        return increment_entities.apply_records(conn, table_name, rows, jid_id_map or {}, ids)
 
     pk_cols = [r[1] for r in col_info if r[5] > 0]
     pk_col = pk_cols[0] if len(pk_cols) == 1 else (pk_cols if pk_cols else ["_id"])
@@ -2276,10 +2286,14 @@ def apply_entity_modifications(
                 u = u.split(".", 1)[0]
             has_device = "device" in table_cols
             if has_device:
+                # Device receipt entities distinguish each companion of the same account.
+                where = "user = ? AND server = ? AND COALESCE(device, 0) = ?"
+                args = [u, s, filtered.get("device") or 0]
+                if "agent" in table_cols:
+                    where += " AND COALESCE(agent, 0) = ?"
+                    args.append(filtered.get("agent") or 0)
                 existing_jid = cur.execute(
-                    "SELECT _id FROM jid WHERE user = ? AND server = ? "
-                    "ORDER BY CASE WHEN device IS NULL OR device = 0 THEN 0 ELSE 1 END, _id ASC LIMIT 1",
-                    (u, s),
+                    f"SELECT _id FROM jid WHERE {where} ORDER BY _id LIMIT 1", args
                 ).fetchone()
             else:
                 existing_jid = cur.execute(
@@ -2428,6 +2442,9 @@ def apply_entity_modifications(
                         filtered_copy["account_jid_row_id"] = jid_id_map[raw_a]
                 sql = f"INSERT INTO chat ({', '.join(insert_cols)}) VALUES ({', '.join('?' for _ in insert_cols)})"
                 cur.execute(sql, [filtered_copy[c] for c in insert_cols])
+                chat_id = cur.lastrowid
+            if entity_ids is not None and "_id" in filtered:
+                entity_ids.chats[filtered["_id"]] = chat_id
             count += 1
             continue
 
@@ -2720,6 +2737,7 @@ def apply_entity_deletions(
     deleted_json_path: str,
     logger: logging.Logger,
     jid_id_map: dict[int, int],
+    entity_ids: increment_entities.ReplayIds | None = None,
 ) -> int:
     """Delete entity records listed in an entity deleted JSON file.
 
@@ -2736,6 +2754,8 @@ def apply_entity_deletions(
         data = json.load(f)
 
     raw_items = data.get("deleted_ids", data) if isinstance(data, dict) else data
+    if not isinstance(raw_items, list) and table_name in increment_entities.PRIMARY_KEYS:
+        raise ValueError(f"Invalid deleted entity records for {table_name}")
     if not isinstance(raw_items, list) or not raw_items:
         return 0
 
@@ -2745,6 +2765,11 @@ def apply_entity_deletions(
         logger.debug(f"Table '{table_name}' does not exist in target database; skipping deletions.")
         return 0
 
+    if table_name in increment_entities.PRIMARY_KEYS:
+        ids = entity_ids or increment_entities.ReplayIds.from_base(conn)
+        return increment_entities.apply_records(
+            conn, table_name, raw_items, jid_id_map, ids, deletion=True
+        )
     col_names = {r[1] for r in col_info}
     pk_col = next((r[1] for r in col_info if r[5] > 0), "_id")
     if table_name == "props" and any(isinstance(x, str) for x in raw_items):
@@ -3980,6 +4005,9 @@ def apply_message_deletions(
     inc_base_seq: int | None,
     messages_bin_path: str | None,
     output_root: str | None,
+    replay_ids: increment_entities.ReplayIds | None = None,
+    *,
+    preserve_source_rows: bool = False,
 ) -> int:
     """Delete messages and auxiliary records in deletedMessages_*.json, resolving intra-increment sequence drift and protecting active entities."""
     with open(deleted_json_path, encoding="utf-8") as f:
@@ -4012,6 +4040,25 @@ def apply_message_deletions(
     final_candidate_ids: list[int] = []
     intra_mapped_ids: set[int] = set()
     for cid in candidate_ids:
+        if replay_ids is not None and cid in replay_ids.messages:
+            local = replay_ids.messages[cid]
+            if local is None or (max_sequence is not None and cid > max_sequence):
+                continue
+            row = cur.execute("SELECT key_id FROM message WHERE _id=?", (local,)).fetchone()
+            if (
+                row is not None
+                and row[0] == replay_ids.message_keys[cid]
+                and row[0] not in active_inc_keys
+            ):
+                final_candidate_ids.append(local)
+                intra_mapped_ids.add(local)
+            continue
+        if preserve_source_rows and replay_ids is not None and cid > replay_ids.base_max["message"]:
+            # Every numbered message carried by the chain has already been mapped.
+            # This source ID is absent, or its target is ambiguous in an unnumbered package.
+            if replay_ids.has_unnumbered_messages:
+                raise ValueError("Cannot resolve deletion of an unnumbered incremental message")
+            continue
         if cid in order_id_to_key:
             target_k = order_id_to_key[cid]
             if target_k in active_inc_keys:
@@ -4032,7 +4079,12 @@ def apply_message_deletions(
                 final_candidate_ids.append(row[0])
                 intra_mapped_ids.add(row[0])
                 continue
-        elif inc_base_seq is not None and cid > inc_base_seq and inc_messages:
+        elif (
+            not preserve_source_rows
+            and inc_base_seq is not None
+            and cid > inc_base_seq
+            and inc_messages
+        ):
             offset = cid - inc_base_seq - 1
             if 0 <= offset < len(inc_messages):
                 target_m = inc_messages[offset]
@@ -4089,7 +4141,13 @@ def apply_message_deletions(
     if output_root is not None and verified_ids:
         from . import preservation
 
-        preservation.preserve_incremental_deletions(conn, verified_ids, output_root, logger)
+        preservation.preserve_incremental_deletions(
+            conn,
+            verified_ids,
+            output_root,
+            logger,
+            managed=preserve_source_rows,
+        )
 
     cur = conn.cursor()
     total_deleted = 0
@@ -4122,7 +4180,10 @@ def apply_message_deletions(
     has_mms_thumb = bool(get_table_columns(conn, "mms_thumbnail_metadata", schema_cache))
     has_quoted_loc = bool(get_table_columns(conn, "message_quoted_location", schema_cache))
     has_quoted_vcard = bool(get_table_columns(conn, "message_quoted_vcard", schema_cache))
-    has_receipt_device = bool(get_table_columns(conn, "receipt_device", schema_cache))
+    has_receipt_device = "message_row_id" in get_table_columns(conn, "receipt_device", schema_cache)
+    has_addon_receipts = "message_add_on_row_id" in get_table_columns(
+        conn, "message_add_on_receipt_device", schema_cache
+    )
     has_link = bool(get_table_columns(conn, "message_link", schema_cache))
     has_mentions = bool(get_table_columns(conn, "message_mentions", schema_cache))
     has_quoted_mentions = bool(get_table_columns(conn, "message_quoted_mentions", schema_cache))
@@ -4131,6 +4192,12 @@ def apply_message_deletions(
         chunk = verified_ids[i : i + chunk_size]
         placeholders = ", ".join("?" for _ in chunk)
 
+        if has_addon_receipts and has_add_on:
+            cur.execute(
+                "DELETE FROM message_add_on_receipt_device WHERE message_add_on_row_id IN "
+                f"(SELECT _id FROM message_add_on WHERE parent_message_row_id IN ({placeholders}))",
+                chunk,
+            )
         if has_add_on_reaction and has_add_on:
             cur.execute(
                 f"DELETE FROM message_add_on_reaction WHERE message_add_on_row_id IN ("
@@ -4575,9 +4642,13 @@ def apply_messages_bin(
     jid_cache: dict[str, int] | None,
     chat_cache: dict[int, int] | None,
     schema_cache: dict[str, set[str]] | None,
+    messages: list[dict] | None = None,
+    *,
+    preserve_source_rows: bool = False,
 ) -> int:
     """Parse messages.bin and replay records into SQLite message, message_media, message_quoted, and add-ons."""
-    messages = read_delimited_messages_bin(messages_bin_path)
+    if messages is None:
+        messages = read_delimited_messages_bin(messages_bin_path)
     if not messages:
         return 0
 
@@ -4760,7 +4831,10 @@ def apply_messages_bin(
     chats_to_unhide: set[int] = set()
     for msg in messages:
         remote_jid = msg["remote_jid"]
-        if not remote_jid or not msg.get("has_content", True):
+        # An authenticated, numbered source envelope is evidence of a row even if
+        # its payload has no displayable text. Preserve its supplied metadata offline.
+        source_row = preserve_source_rows and msg.get("order_id") and msg.get("key_id")
+        if not remote_jid or (not source_row and not msg.get("has_content", True)):
             continue
 
         is_group = bool(
@@ -4792,7 +4866,7 @@ def apply_messages_bin(
             )
         )
 
-        if not is_conversational and not is_stub and not is_add_on and not is_revoked:
+        if not (source_row or is_conversational or is_stub or is_add_on or is_revoked):
             # Control / empty / status frame without conversational message or system stub.
             # If user receipts are present on an existing message, attach them without inserting a blank message.
             if msg.get("user_receipts") and msg.get("key_id"):
@@ -5213,7 +5287,7 @@ def apply_messages_bin(
 
         # --- Case B: New message insertion ---
         else:
-            if not msg_key and "chat_row_id" in msg_cols:
+            if not preserve_source_rows and not msg_key and "chat_row_id" in msg_cols:
                 cur.execute(
                     "DELETE FROM message WHERE chat_row_id = ? AND timestamp = ? AND from_me = ?",
                     (chat_row_id, msg["timestamp"], msg["from_me"]),
@@ -5842,6 +5916,7 @@ def apply_messages_bin(
                                     ("message_media", "message_row_id"),
                                     ("audio_data", "message_row_id"),
                                     ("receipt_user", "message_row_id"),
+                                    ("receipt_device", "message_row_id"),
                                     ("message_view_once_media", "message_row_id"),
                                     ("message_secret", "message_row_id"),
                                     ("message_add_on", "parent_message_row_id"),
@@ -6288,6 +6363,9 @@ def apply_increment_folder(
     jid_id_map: dict[int, int],
     phone_base_seq: int | None,
     output_root: str | None,
+    entity_ids: increment_entities.ReplayIds | None = None,
+    *,
+    preserve_source_rows: bool = False,
 ) -> dict:
     """Apply an unpacked increment directory onto the active SQLite database.
 
@@ -6299,6 +6377,12 @@ def apply_increment_folder(
     - Step 5: Autoincrement Sequence Roll-Forward (align sequence ceilings after message replay & deletions)
     - Step 6: Chat Message Pointer Sanitization & Step 6b Correlated Phantom Pruning
     """
+    if entity_ids is None:
+        entity_ids = increment_entities.ReplayIds.from_base(conn)
+    if jid_cache is None:
+        jid_cache = {}
+    if chat_cache is None:
+        chat_cache = {}
     header_path = os.path.join(inc_dir, "header.json")
     header = {}
     if os.path.isfile(header_path):
@@ -6323,6 +6407,7 @@ def apply_increment_folder(
     )
     seq_path = os.path.join(inc_dir, seq_name)
     max_msg_seq = None
+    addon_ceiling = None
     if os.path.isfile(seq_path):
         try:
             with open(seq_path, encoding="utf-8") as sf:
@@ -6333,11 +6418,13 @@ def apply_increment_folder(
                 else (seq_data if isinstance(seq_data, list) else [])
             )
             for item in seq_items:
-                if isinstance(item, dict) and item.get("name") == "message":
-                    val = item.get("value", item.get("seq"))
-                    if val is not None:
-                        max_msg_seq = int(val)
-                        break
+                if not isinstance(item, dict):
+                    continue
+                val = item.get("value", item.get("seq"))
+                if item.get("name") == "message" and val is not None:
+                    max_msg_seq = int(val)
+                elif item.get("name") == "message_add_on" and type(val) is int and val >= 0:
+                    addon_ceiling = val
         except Exception as ex:
             logger.warning("Could not read message sequence ceiling from %s: %s", seq_path, ex)
 
@@ -6366,18 +6453,26 @@ def apply_increment_folder(
         mod_files = [
             fn for fn in os.listdir(inc_dir) if "_modified_" in fn and fn.endswith(".json")
         ]
+        deferred_mods = []
         for mf in sorted(mod_files, key=_entity_file_sort_key):
             table_name = mf.split("_modified_")[0]
+            if table_name in increment_entities.PRIMARY_KEYS:
+                deferred_mods.append((table_name, os.path.join(inc_dir, mf)))
+                continue
             stats["entity_modified"] += apply_entity_modifications(
-                conn, table_name, os.path.join(inc_dir, mf), logger, jid_id_map
+                conn, table_name, os.path.join(inc_dir, mf), logger, jid_id_map, entity_ids
             )
 
         # Step 2: Auxiliary entity deletions sorted by foreign key dependency
         del_files = [fn for fn in os.listdir(inc_dir) if "_deleted_" in fn and fn.endswith(".json")]
+        deferred_dels = []
         for df in sorted(del_files, key=_entity_file_sort_key):
             table_name = df.split("_deleted_")[0]
+            if table_name in increment_entities.PRIMARY_KEYS:
+                deferred_dels.append((table_name, os.path.join(inc_dir, df)))
+                continue
             stats["entity_deleted"] += apply_entity_deletions(
-                conn, table_name, os.path.join(inc_dir, df), logger, jid_id_map
+                conn, table_name, os.path.join(inc_dir, df), logger, jid_id_map, entity_ids
             )
 
         # Capture baseline sequence before message replay to map intra-increment deletions
@@ -6396,9 +6491,39 @@ def apply_increment_folder(
 
         # Step 3: Protobuf message replay (replay messages and add-ons before processing deletions)
         messages_bin_path = os.path.join(inc_dir, "messages.bin")
-        if os.path.isfile(messages_bin_path):
+        messages = (
+            read_delimited_messages_bin(messages_bin_path)
+            if os.path.isfile(messages_bin_path)
+            else []
+        )
+        addon_before = increment_addons.before_messages(conn, messages)
+        if messages:
+            receipt_before = None
+            if "_id" in get_table_columns(conn, "receipt_user", schema_cache):
+                receipt_before = increment_entities.max_id(conn, "receipt_user")
             stats["messages_inserted"] += apply_messages_bin(
-                conn, messages_bin_path, logger, jid_cache, chat_cache, schema_cache
+                conn,
+                messages_bin_path,
+                logger,
+                jid_cache,
+                chat_cache,
+                schema_cache,
+                messages,
+                preserve_source_rows=preserve_source_rows,
+            )
+            entity_ids.remember_messages(conn, messages, jid_cache, chat_cache)
+            if receipt_before is not None:
+                entity_ids.remember_generated_receipts(conn, receipt_before)
+        increment_addons.after_messages(conn, addon_before, entity_ids, addon_ceiling)
+
+        # Native entities can point to messages and receipts created in this package.
+        for table, path in deferred_mods:
+            stats["entity_modified"] += apply_entity_modifications(
+                conn, table, path, logger, jid_id_map, entity_ids
+            )
+        for table, path in deferred_dels:
+            stats["entity_deleted"] += apply_entity_deletions(
+                conn, table, path, logger, jid_id_map, entity_ids
             )
 
         # Step 4: Defensive message deletions (resolve intra-increment sequence drift, entity protection, incremental preservation)
@@ -6427,6 +6552,8 @@ def apply_increment_folder(
                     inc_base_seq,
                     messages_bin_path,
                     output_root,
+                    entity_ids,
+                    preserve_source_rows=preserve_source_rows,
                 )
 
         # Step 5: Sequence roll-forward (align sequence ceilings after message replay & deletions)
@@ -6499,6 +6626,7 @@ def migrate_restored_backup_to_lid(conn: sqlite3.Connection, logger: logging.Log
     chat_cols = {r[1] for r in cur.execute("PRAGMA table_info(chat)").fetchall()}
     has_account_jid = "account_jid_row_id" in chat_cols
     has_hidden = "hidden" in chat_cols
+    has_orphaned_receipts = "chat_row_id" in get_table_columns(conn, "receipt_orphaned", None)
 
     # Step A: Link phone chats to their LID in account_jid_row_id
     if has_account_jid:
@@ -6536,6 +6664,11 @@ def migrate_restored_backup_to_lid(conn: sqlite3.Connection, logger: logging.Log
                 (phone_chat_id, lid_chat_id),
             )
             msgs_moved = cur.rowcount
+            if has_orphaned_receipts:
+                cur.execute(
+                    "UPDATE receipt_orphaned SET chat_row_id=? WHERE chat_row_id=?",
+                    (phone_chat_id, lid_chat_id),
+                )
 
             if msgs_moved > 0:
                 try:
@@ -6644,6 +6777,10 @@ def migrate_restored_backup_to_lid(conn: sqlite3.Connection, logger: logging.Log
                 (c1_id, c2_id),
             )
             msgs_moved = cur.rowcount
+            if has_orphaned_receipts:
+                cur.execute(
+                    "UPDATE receipt_orphaned SET chat_row_id=? WHERE chat_row_id=?", (c1_id, c2_id)
+                )
 
             if msgs_moved > 0:
                 try:
@@ -6813,6 +6950,8 @@ def merge_increments(
     staging_dir: str,
     logger: logging.Logger,
     output_root: str | None,
+    *,
+    preserve_source_rows: bool = False,
 ) -> int:
     """Merge a base decrypted database and a sequence of increment archives into output_db_path.
 
@@ -6952,6 +7091,7 @@ def merge_increments(
                     chat_cache[r[0]] = r[1]
 
         jid_id_map: dict[int, int] = {}
+        entity_ids = increment_entities.ReplayIds.from_base(conn)
         phone_msg_seq = None
         try:
             cur.execute("SELECT seq FROM SQLITE_SEQUENCE WHERE name = 'message'")
@@ -6982,6 +7122,8 @@ def merge_increments(
                 jid_id_map,
                 phone_msg_seq,
                 output_root,
+                entity_ids,
+                preserve_source_rows=preserve_source_rows,
             )
             inc_seq_path = os.path.join(work_dir, "sequences.json")
             if os.path.isfile(inc_seq_path):
@@ -7020,35 +7162,40 @@ def merge_increments(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_media'"
                 ).fetchone()
             )
-            tables_to_check = [
-                ("message_media", "message_row_id"),
-                ("audio_data", "message_row_id"),
-                ("message_vcard", "message_row_id"),
-                ("message_location", "message_row_id"),
-                ("message_text", "message_row_id"),
-                ("message_thumbnail", "message_row_id"),
-                ("message_add_on", "parent_message_row_id"),
-                ("receipt_user", "message_row_id"),
-                ("message_system", "message_row_id"),
-                ("message_revoked", "message_row_id"),
-                ("message_edit_info", "message_row_id"),
-            ]
-            del_clauses = ["message_type = 0", "(text_data IS NULL OR TRIM(text_data) = '')"]
-            for tbl, col in tables_to_check:
-                if bool(
-                    cur.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
-                    ).fetchone()
-                ):
-                    del_clauses.append(
-                        f"NOT EXISTS (SELECT 1 FROM {tbl} t WHERE t.{col} = message._id)"
+            # Offline sources are validated against capture evidence. An existing
+            # key or numbered envelope can legitimately have an empty body.
+            if not preserve_source_rows:
+                tables_to_check = [
+                    ("message_media", "message_row_id"),
+                    ("audio_data", "message_row_id"),
+                    ("message_vcard", "message_row_id"),
+                    ("message_location", "message_row_id"),
+                    ("message_text", "message_row_id"),
+                    ("message_thumbnail", "message_row_id"),
+                    ("message_add_on", "parent_message_row_id"),
+                    ("receipt_user", "message_row_id"),
+                    ("message_system", "message_row_id"),
+                    ("message_revoked", "message_row_id"),
+                    ("message_edit_info", "message_row_id"),
+                ]
+                if "message_row_id" in get_table_columns(conn, "receipt_device", schema_cache):
+                    tables_to_check.append(("receipt_device", "message_row_id"))
+                del_clauses = ["message_type = 0", "(text_data IS NULL OR TRIM(text_data) = '')"]
+                for tbl, col in tables_to_check:
+                    if bool(
+                        cur.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                        ).fetchone()
+                    ):
+                        del_clauses.append(
+                            f"NOT EXISTS (SELECT 1 FROM {tbl} t WHERE t.{col} = message._id)"
+                        )
+                cur.execute(f"DELETE FROM message WHERE {' AND '.join(del_clauses)}")
+                deleted_phantoms = cur.rowcount
+                if deleted_phantoms > 0:
+                    logger.info(
+                        f"Purged {deleted_phantoms} phantom empty message(s) from message table."
                     )
-            cur.execute(f"DELETE FROM message WHERE {' AND '.join(del_clauses)}")
-            deleted_phantoms = cur.rowcount
-            if deleted_phantoms > 0:
-                logger.info(
-                    f"Purged {deleted_phantoms} phantom empty message(s) from message table."
-                )
 
             chat_cols = {r[1] for r in cur.execute("PRAGMA table_info('chat')").fetchall()}
             if "hidden" in chat_cols:

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="384" viewBox="0 0 680 384" role="img" aria-labelledby="title description">
+<title id="title">Browse one account and source history at a time</title>
+<desc id="description">Illustration of a local Viewer session. The Account selector shows two accounts. Account 1 is active and its iPhone history is selected. A synthetic two-message chat illustrates the conversation pane. The chat list and search use the selected history.</desc>
+<g font-family="Arial, Helvetica, sans-serif">
+<rect x="1" y="1" width="678" height="382" rx="22" fill="#102630" stroke="#39505a" stroke-width="2"/>
+<rect x="23" y="22" width="634" height="338" rx="15" fill="#f5f7f1" stroke="#82969b" stroke-width="2"/>
+<rect x="23" y="22" width="634" height="48" rx="15" fill="#243d48"/>
+<rect x="24" y="49" width="632" height="20" rx="0" fill="#243d48"/>
+<circle cx="46" cy="45" r="4" fill="#93acae"/>
+<circle cx="60" cy="45" r="4" fill="#93acae"/>
+<text x="82" y="52" font-size="23" fill="#ffffff" font-weight="700" text-anchor="start">Local Viewer</text>
+<text x="636" y="52" font-size="18" fill="#d0ded9" font-weight="400" text-anchor="end">Illustration</text>
+<text x="42" y="99" font-size="17" fill="#4c6267" font-weight="700" text-anchor="start" letter-spacing="1.5">ACCOUNT</text>
+<text x="323" y="99" font-size="17" fill="#4c6267" font-weight="700" text-anchor="start" letter-spacing="1.5">SOURCE HISTORY</text>
+<rect x="40" y="110" width="257" height="50" rx="8" fill="#fffef9" stroke="#cbd5cf" stroke-width="2"/>
+<rect x="320" y="110" width="317" height="50" rx="8" fill="#fffef9" stroke="#cbd5cf" stroke-width="2"/>
+<circle cx="64" cy="135" r="12" fill="#83e9bc"/>
+<circle cx="64" cy="135" r="4.68" fill="#15594b"/>
+<text x="86" y="143" font-size="24" fill="#172c36" font-weight="700" text-anchor="start">Account 1</text>
+<path d="M266 131l6 6 6 -6" fill="none" stroke="#4c6267" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<text x="335" y="143" font-size="24" fill="#172c36" font-weight="700" text-anchor="start">iPhone backup</text>
+<path d="M607 131l6 6 6 -6" fill="none" stroke="#4c6267" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="40" y="169" width="257" height="111" rx="9" fill="#fffef9" stroke="#7a9890" stroke-width="2"/>
+<rect x="46" y="175" width="245" height="46" rx="6" fill="#e4f3ea"/>
+<circle cx="65" cy="198" r="10" fill="#83e9bc"/>
+<circle cx="65" cy="198" r="3.9000000000000004" fill="#15594b"/>
+<text x="88" y="206" font-size="23" fill="#15594b" font-weight="700" text-anchor="start">Account 1</text>
+<circle cx="271" cy="198" r="10" fill="#83e9bc"/>
+<path d="M267 198l3 3 5 -6" fill="none" stroke="#15594b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M52 226h232" fill="none" stroke="#cbd5cf" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="55" y="241" width="20" height="20" rx="2.7" fill="#c8b9fc"/>
+<rect x="61.4" y="247.4" width="7.199999999999999" height="7.199999999999999" rx="1.2" fill="#473569"/>
+<text x="88" y="259" font-size="23" fill="#473569" font-weight="400" text-anchor="start">Account 2</text>
+<rect x="40" y="293" width="257" height="48" rx="8" fill="#e8ede7"/>
+<circle cx="62" cy="314" r="5" fill="none" stroke="#4c6267" stroke-width="2.5"/>
+<path d="M66 318l5 5" fill="none" stroke="#4c6267" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<text x="85" y="325" font-size="22" fill="#4c6267" font-weight="400" text-anchor="start">Search chats</text>
+<rect x="320" y="169" width="317" height="172" rx="9" fill="#e9eee7"/>
+<rect x="321" y="170" width="315" height="41" rx="9" fill="#dbe6de"/>
+<rect x="321" y="200" width="315" height="9" rx="0" fill="#dbe6de"/>
+<circle cx="346" cy="190" r="12" fill="#f5f8f3"/>
+<text x="346" y="196" font-size="15" fill="#15594b" font-weight="700" text-anchor="middle">G</text>
+<text x="367" y="198" font-size="22" fill="#172c36" font-weight="700" text-anchor="start">Garden club</text>
+<circle cx="609" cy="187" r="5" fill="none" stroke="#4c6267" stroke-width="2.5"/>
+<path d="M613 191l5 5" fill="none" stroke="#4c6267" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="333" y="223" width="204" height="40" rx="8" fill="#fffef9"/>
+<text x="345" y="250" font-size="22" fill="#172c36" font-weight="400" text-anchor="start">Seedlings ready?</text>
+<rect x="442" y="277" width="181" height="42" rx="8" fill="#cae8d6"/>
+<text x="456" y="305" font-size="22" fill="#172c36" font-weight="400" text-anchor="start">All planted!</text>
+</g>
+</svg>

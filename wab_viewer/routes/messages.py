@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 
 from flask import Blueprint, jsonify, request
 
@@ -27,6 +26,7 @@ from ..hydration import (
     _resolve_and_cache_reactions,
     _strip_none_reactions,
 )
+from ..managed_contacts import contact_value, sender_name_sql
 from ..preserved import (
     _merge_messages,
     _query_preserved_messages,
@@ -96,16 +96,53 @@ def api_messages():
             )
             .fetchall()
         )
+        if rows and ctx.caps.managed_android:
+            # Cached messages may predate a contacts-only update or the first typed chat IDs.
+            conn = ctx.get_wa()
+            chat_pred, chat_params = _resolve_android_chat_filter(
+                conn, chat_id, chat_type, ctx.android_chat_row_ids_cache
+            )
+            ids = [row["msg_id"] for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            current_sender = sender_name_sql(
+                "m.sender_jid_row_id",
+                "c.jid_row_id",
+                "1" if chat_type == "group" else "0",
+                "m.from_me",
+            )
+            labels = {
+                row["id"]: row
+                for row in conn.execute(
+                    f"""
+                SELECT m._id AS id, {current_sender} AS sender,
+                       CASE WHEN mq.from_me=1 THEN 'You'
+                            ELSE COALESCE({contact_value("mq.sender_jid_row_id")}, '') END AS quoted_sender
+                FROM message m JOIN chat c ON c._id=m.chat_row_id
+                LEFT JOIN message_quoted mq ON mq.message_row_id=m._id
+                WHERE {chat_pred} AND m._id IN ({placeholders})
+            """,
+                    [*chat_params, *ids],
+                )
+            }
+            rows = (
+                [
+                    {
+                        **dict(r),
+                        "sender": labels[r["msg_id"]]["sender"],
+                        "quoted_sender": labels[r["msg_id"]]["quoted_sender"],
+                    }
+                    for r in rows
+                    if r["msg_id"] in labels
+                ]
+                if len(labels) == len(rows)
+                else []
+            )
         if rows:
             _maybe_start_indexing(
+                ctx,
                 chat_id,
                 chat_type,
-                ctx.get_cache(),
-                ctx.source_type,
-                ctx.wa_db_path,
-                ctx.output_root,
-                ctx.indexing_state,
-                ctx.indexing_lock,
+                android_chat_filter=(chat_pred, chat_params) if ctx.caps.managed_android else None,
             )
             if ctx.source_type == "android" and rows:
                 rows = [dict(r) for r in rows]
@@ -172,7 +209,11 @@ def api_messages():
                         if r.get("media_type") not in ("text", "link", "deleted", "service")
                         and not r.get("archive_path")
                     ]
-                    if unresolved_media and ctx.get_wa() is not None:
+                    if (
+                        unresolved_media
+                        and not ctx.caps.has_managed_attachments
+                        and ctx.get_wa() is not None
+                    ):
                         wa = ctx.get_wa()
                         mids = [r["msg_id"] for r in unresolved_media]
                         placeholders = ",".join("?" * len(mids))
@@ -271,7 +312,15 @@ def api_messages():
                     pres = ctx.get_preserved()
                     if pres is not None:
                         pres_rows = _query_preserved_messages(
-                            pres, chat_id, chat_type, None, None, False, False, limit
+                            pres,
+                            chat_id,
+                            chat_type,
+                            None,
+                            None,
+                            False,
+                            False,
+                            limit,
+                            live_conn=ctx.get_wa(),
                         )
                         if pres_rows:
                             rows = _merge_messages(rows, pres_rows, True, limit)
@@ -296,7 +345,11 @@ def api_messages():
                     rows = _merge_chat_calls_with_messages(
                         rows, live_calls, pres_calls, True, limit
                     )
-                    return jsonify(_normalize_message_rows(rows))
+                    return jsonify(
+                        _normalize_message_rows(
+                            rows, ctx.get_archive() if ctx.caps.has_managed_attachments else None
+                        )
+                    )
 
     conn = ctx.get_wa()
     if conn is None:
@@ -304,7 +357,15 @@ def api_messages():
         pres_rows: list[dict] = []
         if pres is not None:
             pres_rows = _query_preserved_messages(
-                pres, chat_id, chat_type, b_val, a_val, inclusive, inclusive, limit
+                pres,
+                chat_id,
+                chat_type,
+                b_val,
+                a_val,
+                inclusive,
+                inclusive,
+                limit,
+                live_conn=ctx.get_wa(),
             )
             _resolve_quoted_msg_ids(pres_rows, ctx.source_type, None, pres)
         descending = a_val is None
@@ -325,18 +386,10 @@ def api_messages():
             ctx.android_chat_row_ids_cache,
         )
         merged = _merge_chat_calls_with_messages(pres_rows, [], pres_calls, descending, limit)
-        return jsonify(_normalize_message_rows(merged))
-
-    if b_val is None and a_val is None:
-        _maybe_start_indexing(
-            chat_id,
-            chat_type,
-            ctx.get_cache(),
-            ctx.source_type,
-            ctx.wa_db_path,
-            ctx.output_root,
-            ctx.indexing_state,
-            ctx.indexing_lock,
+        return jsonify(
+            _normalize_message_rows(
+                merged, ctx.get_archive() if ctx.caps.has_managed_attachments else None
+            )
         )
 
     select = ctx.queries.android_select if ctx.source_type == "android" else ctx.queries.ios_select
@@ -352,6 +405,14 @@ def api_messages():
         chat_pred, chat_params = _ios_chat_filter(chat_id)
         ts_col = "m.ZMESSAGEDATE"
         sort_phys_col = "m.Z_PK"
+
+    if b_val is None and a_val is None:
+        _maybe_start_indexing(
+            ctx,
+            chat_id,
+            chat_type,
+            android_chat_filter=(chat_pred, chat_params) if ctx.caps.managed_android else None,
+        )
 
     if b_val is not None:
         if ctx.source_type == "ios":
@@ -454,7 +515,15 @@ def api_messages():
     _hydrate_live_photos(rows, ctx.source_type, conn)
     if pres is not None:
         pres_rows = _query_preserved_messages(
-            pres, chat_id, chat_type, b_val, a_val, inclusive, inclusive, limit
+            pres,
+            chat_id,
+            chat_type,
+            b_val,
+            a_val,
+            inclusive,
+            inclusive,
+            limit,
+            live_conn=ctx.get_wa(),
         )
         if pres_rows:
             _hydrate_mentions(pres_rows, ctx.source_type, conn, pres)
@@ -463,11 +532,7 @@ def api_messages():
     _resolve_quoted_msg_ids(rows, ctx.source_type, conn, pres)
 
     if b_val is None and a_val is None:
-        threading.Thread(
-            target=_backfill_recent_messages,
-            args=(ctx.archive_db_path, [dict(r) for r in rows]),
-            daemon=True,
-        ).start()
+        ctx.start_worker(_backfill_recent_messages, ctx.archive_db_path, [dict(r) for r in rows])
 
     descending = a_val is None
     live_calls, pres_calls = _fetch_chat_calls_for_window(
@@ -487,7 +552,11 @@ def api_messages():
         ctx.android_chat_row_ids_cache,
     )
     rows = _merge_chat_calls_with_messages(rows, live_calls, pres_calls, descending, limit)
-    return jsonify(_normalize_message_rows(rows))
+    return jsonify(
+        _normalize_message_rows(
+            rows, ctx.get_archive() if ctx.caps.has_managed_attachments else None
+        )
+    )
 
 
 @bp.route("/api/messages/at")
@@ -594,10 +663,10 @@ def api_messages_at():
         )
         if pres is not None:
             pres_before = _query_preserved_messages(
-                pres, chat_id, chat_type, ts, None, True, False, half
+                pres, chat_id, chat_type, ts, None, True, False, half, live_conn=ctx.get_wa()
             )
             pres_after = _query_preserved_messages(
-                pres, chat_id, chat_type, None, ts, False, False, half
+                pres, chat_id, chat_type, None, ts, False, False, half, live_conn=ctx.get_wa()
             )
             _resolve_quoted_msg_ids(pres_before, ctx.source_type, None, pres)
             _resolve_quoted_msg_ids(pres_after, ctx.source_type, None, pres)
@@ -646,7 +715,11 @@ def api_messages_at():
             merged_after, pres_after + pres_calls_after, target_key
         )
         combined = list(reversed(merged_before)) + merged_after
-        return jsonify(_normalize_message_rows(combined))
+        return jsonify(
+            _normalize_message_rows(
+                combined, ctx.get_archive() if ctx.caps.has_managed_attachments else None
+            )
+        )
 
     select = ctx.queries.android_select if ctx.source_type == "android" else ctx.queries.ios_select
     extra = ctx.queries.android_filter if ctx.source_type == "android" else ctx.queries.ios_filter
@@ -730,10 +803,10 @@ def api_messages_at():
     live_after = [r for r in combined if r["timestamp_ms"] > ts]
     if pres is not None:
         pres_before = _query_preserved_messages(
-            pres, chat_id, chat_type, ts, None, True, False, half
+            pres, chat_id, chat_type, ts, None, True, False, half, live_conn=ctx.get_wa()
         )
         pres_after = _query_preserved_messages(
-            pres, chat_id, chat_type, None, ts, False, False, half
+            pres, chat_id, chat_type, None, ts, False, False, half, live_conn=ctx.get_wa()
         )
         if pres_before:
             _hydrate_mentions(pres_before, ctx.source_type, conn, pres)
@@ -799,7 +872,13 @@ def api_messages_at():
         target_key,
     )
     combined = list(reversed(final_before)) + final_after
-    return jsonify(_strip_none_reactions(_normalize_message_rows(combined)))
+    return jsonify(
+        _strip_none_reactions(
+            _normalize_message_rows(
+                combined, ctx.get_archive() if ctx.caps.has_managed_attachments else None
+            )
+        )
+    )
 
 
 @bp.route("/api/message_receipts/<int:message_id>")

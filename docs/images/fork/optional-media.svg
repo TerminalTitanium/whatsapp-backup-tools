@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="421" viewBox="0 0 680 421" role="img" aria-labelledby="title description">
+<title id="title">Add the right file to the right place</title>
+<desc id="description">Optional Mac recovery verifies a file against a reported message attachment. Re-import places it in the Android archive. Unresolved attachments stay listed. A separate local avatar package matches the selected account and exact contact or group ID. Viewer uses initials where an image is unavailable.</desc>
+<g font-family="Arial, Helvetica, sans-serif">
+<rect x="1" y="1" width="678" height="419" rx="22" fill="#f7f6ef" stroke="#c7d1ca" stroke-width="2"/>
+<rect x="25" y="25" width="630" height="172" rx="16" fill="#e5f2e8" stroke="#bfd3c4" stroke-width="1.5"/>
+<rect x="47" y="61" width="88" height="78" rx="6" fill="#bfdbcb" stroke="#759785" stroke-width="2"/>
+<rect x="55" y="69" width="92" height="76" rx="5" fill="#eff7ed" stroke="#15594b" stroke-width="2"/>
+<circle cx="121.24" cy="91.8" r="6.8999999999999995" fill="#15594b"/>
+<path d="M62.36 130.56l24.840000000000003 -29.64 14.72 12.920000000000002 11.04 -8.36 25.76 25.080000000000002" fill="none" stroke="#15594b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="140" cy="140" r="10" fill="#83e9bc"/>
+<path d="M136 140l3 3 5 -6" fill="none" stroke="#15594b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+<text x="171" y="67" font-size="28" fill="#172c36" font-weight="700" text-anchor="start">Recover a message attachment</text>
+<text x="171" y="101" font-size="23" fill="#172c36" font-weight="400" text-anchor="start">Match a local file by its SHA-256 hash.</text>
+<text x="171" y="129" font-size="23" fill="#172c36" font-weight="400" text-anchor="start">Re-import to show it in the chat.</text>
+<text x="171" y="170" font-size="21" fill="#4c6267" font-weight="400" text-anchor="start">Unresolved files stay in the report.</text>
+<rect x="25" y="215" width="630" height="181" rx="16" fill="#f0ecf6" stroke="#d4c9df" stroke-width="1.5"/>
+<circle cx="91" cy="281" r="35" fill="#dfd5ef" stroke="#8e7daf" stroke-width="2"/>
+<circle cx="91" cy="272" r="9" fill="#786798"/>
+<path d="M73 298q3 -17 18 -17t18 17" fill="#786798" stroke="#786798" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="124" cy="321" r="22" fill="#fffef9" stroke="#9c88b4" stroke-width="2"/>
+<text x="124" y="328" font-size="17" fill="#473569" font-weight="700" text-anchor="middle">AB</text>
+<text x="171" y="256" font-size="28" fill="#172c36" font-weight="700" text-anchor="start">Add a contact or group avatar</text>
+<text x="171" y="290" font-size="23" fill="#172c36" font-weight="400" text-anchor="start">Match the local image to this account</text>
+<text x="171" y="318" font-size="23" fill="#172c36" font-weight="400" text-anchor="start">and the exact contact or group ID.</text>
+<text x="171" y="359" font-size="21" fill="#4c6267" font-weight="400" text-anchor="start">Viewer uses initials when no image</text>
+<text x="171" y="384" font-size="21" fill="#4c6267" font-weight="400" text-anchor="start">is available.</text>
+</g>
+</svg>

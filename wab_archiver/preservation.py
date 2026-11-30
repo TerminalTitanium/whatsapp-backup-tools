@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from shared.db import extract_ios_link_description
+from shared.db import classify_media_type, extract_ios_link_description
 from shared.source_detection import WA_DATABASES_DIR_NAME
 
 from .progress import ProgressReporter
@@ -976,8 +976,92 @@ def hydrate_ios_mentions_for_preservation(
             r["mentions"] = json.dumps(m_dict, ensure_ascii=False, separators=(",", ":"))
 
 
+def _hydrate_archived_attachments(conn: sqlite3.Connection, messages: list[dict]) -> None:
+    """Retain the previous publication's message-to-file bindings before its row IDs change."""
+    ids = list({row["msg_id"] for row in messages})
+    attachments = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for mid, kind, media_id, original, path in conn.execute(
+            f"""SELECT message_row_id, kind, media_row_id, original_path, archive_path
+                FROM arch.offline_current_attachments
+                WHERE message_row_id IN ({placeholders})
+                ORDER BY message_row_id, kind != 'media', kind, media_row_id""",
+            chunk,
+        ):
+            attachments.setdefault(mid, []).append(
+                {
+                    "kind": kind,
+                    "media_row_id": media_id,
+                    "original_path": original,
+                    "archive_path": path,
+                    "media_type": classify_media_type(original, path),
+                    "media_name": Path(path or original).name,
+                }
+            )
+
+    for row in messages:
+        items = attachments.get(row["msg_id"])
+        if not items:
+            continue
+        first = next((item for item in items if item["archive_path"]), items[0])
+        row["archive_path"] = first["archive_path"]
+        row["original_path"] = first["original_path"]
+        if len(items) > 1:
+            metadata = json.loads(row["service_metadata"] or "{}")
+            metadata["attachments"] = items
+            row["service_metadata"] = json.dumps(metadata, ensure_ascii=False)
+
+
+def _managed_history_identities(db):
+    from .offline_chat_paths import confirmed_phone_links, jid_values
+
+    jids = jid_values(db)
+    phones, mapped = confirmed_phone_links(db, jids)
+    canonical = {}
+    for row, jid in jids.items():
+        phone = phones.get(mapped.get(row, row))
+        canonical[row] = phone + "@s.whatsapp.net" if phone else jid
+    chats = {
+        cid: (jids[rid], canonical[rid])
+        for cid, rid in db.execute("SELECT _id,jid_row_id FROM chat")
+        if rid in jids
+    }
+    return chats, canonical
+
+
+def match_managed_history_keys(db, rows):
+    """Reuse a previous physical key only when the retained native identity agrees."""
+    from .offline_chat_paths import _full_jid
+
+    contacts = [r for r in rows if r.get("chat_type") == "contact" and _full_jid(r.get("chat_jid"))]
+    keys = list({r["stanza_id"] for r in contacts})
+    known = {}
+    for offset in range(0, len(keys), 400):
+        batch = keys[offset : offset + 400]
+        marks = ",".join("?" for _ in batch)
+        for physical, native, stanza in db.execute(
+            f"SELECT chat_id, chat_jid, stanza_id FROM preserved_messages "
+            f"WHERE chat_type='contact' AND stanza_id IN ({marks})",
+            batch,
+        ):
+            if _full_jid(native):
+                known[native, stanza] = physical
+    for r in contacts:
+        native, stanza = r["chat_jid"], r["stanza_id"]
+        r["chat_id"] = known.get(
+            (native, stanza), known.get((r.get("_native_chat_jid"), stanza), native)
+        )
+
+
 def diff_and_extract_android(
-    old_db_path: str, new_db_path: str, archive_db_path: str, logger: logging.Logger
+    old_db_path: str,
+    new_db_path: str,
+    archive_db_path: str,
+    logger: logging.Logger,
+    *,
+    managed=False,
 ) -> list[dict]:
     """
     Diff an Android msgstore.db against incoming new_db and extract deleted/revoked messages.
@@ -1033,7 +1117,8 @@ def diff_and_extract_android(
         has_jid = "jid" in old_tables
         has_cur_revoked = "message_revoked" in cur_tables
         has_arch_contacts = "contacts" in arch_tables
-        has_arch_copies = "archive_copies" in arch_tables
+        has_attachment_bindings = "offline_current_attachments" in arch_tables
+        has_arch_copies = "archive_copies" in arch_tables and not has_attachment_bindings
         has_message_text = "message_text" in old_tables
         has_message_thumbnail = "message_thumbnail" in old_tables
         has_audio_data = "audio_data" in old_tables
@@ -1333,6 +1418,36 @@ def diff_and_extract_android(
         if old_count == 0 or min_id is None or max_id is None:
             return []
 
+        same_chat = ""
+        managed_chat_column = ""
+        if managed:
+            with contextlib.closing(sqlite3.connect(old_db_path)) as old_db:
+                previous, senders = _managed_history_identities(old_db)
+            current, _ = _managed_history_identities(conn)
+
+            def matches_chat(old_id, new_id):
+                a, b = previous.get(old_id), current.get(new_id)
+                return a is None or b is None or a[0] == b[0] or a[1] == b[1]
+
+            conn.create_function("matches_chat", 2, matches_chat, deterministic=True)
+            conn.create_function(
+                "previous_contact",
+                1,
+                lambda cid: previous.get(cid, (None, None))[1],
+                deterministic=True,
+            )
+            conn.create_function(
+                "previous_native",
+                1,
+                lambda cid: previous.get(cid, (None, None))[0],
+                deterministic=True,
+            )
+            conn.create_function("previous_sender", 1, senders.get, deterministic=True)
+            same_chat = " AND cur.from_me=m.from_me AND matches_chat(m.chat_row_id,cur.chat_row_id)"
+            chat_jid_sql = "previous_contact(m.chat_row_id)"
+            sender_jid_sql = "previous_sender(m.sender_jid_row_id)"
+            managed_chat_column = "previous_native(m.chat_row_id) AS _native_chat_jid,"
+
         # 1. Identify missing messages (deleted on device)
         sql_check_deleted = f"""
             SELECT m._id
@@ -1340,7 +1455,7 @@ def diff_and_extract_android(
             WHERE m._id >= ? AND m._id < ? AND (
                 (
                     m.key_id IS NOT NULL AND m.key_id != ''
-                    AND NOT EXISTS (SELECT 1 FROM message cur WHERE cur.key_id = m.key_id)
+                    AND NOT EXISTS (SELECT 1 FROM message cur WHERE cur.key_id = m.key_id {same_chat})
                 ) OR (
                     (m.key_id IS NULL OR m.key_id = '')
                     AND NOT EXISTS (
@@ -1374,6 +1489,7 @@ def diff_and_extract_android(
                     ELSE COALESCE(j_chat.user, CAST(m.chat_row_id AS TEXT))
                 END AS chat_id,
                 CASE WHEN {chat_subject_expr} IS NOT NULL THEN 'group' ELSE 'contact' END AS chat_type,
+                {managed_chat_column}
                 {chat_jid_sql} AS chat_jid,
                 COALESCE(m.timestamp, 0) AS timestamp_ms,
                 COALESCE(
@@ -1473,6 +1589,7 @@ def diff_and_extract_android(
         sql_revoked = f"""
             SELECT
                 m._id AS msg_id,
+                cur._id AS _current_revoked_id,
                 COALESCE(NULLIF(m.key_id, ''), 'msg_' || m._id) AS stanza_id,
                 CASE
                     WHEN {chat_subject_expr} IS NOT NULL THEN
@@ -1483,6 +1600,7 @@ def diff_and_extract_android(
                     ELSE COALESCE(j_chat.user, CAST(m.chat_row_id AS TEXT))
                 END AS chat_id,
                 CASE WHEN {chat_subject_expr} IS NOT NULL THEN 'group' ELSE 'contact' END AS chat_type,
+                {managed_chat_column}
                 {chat_jid_sql} AS chat_jid,
                 COALESCE(m.timestamp, 0) AS timestamp_ms,
                 COALESCE(
@@ -1539,7 +1657,7 @@ def diff_and_extract_android(
                     ELSE 'revoked_by_sender'
                 END AS preservation_reason
             FROM old_db.message m
-            JOIN message cur ON cur.key_id = m.key_id
+            JOIN message cur ON cur.key_id = m.key_id {same_chat}
             LEFT JOIN old_db.chat c ON c._id = m.chat_row_id
             LEFT JOIN old_db.jid j_chat ON j_chat._id = c.jid_row_id
             LEFT JOIN old_db.jid j ON j._id = m.sender_jid_row_id
@@ -1770,10 +1888,10 @@ def diff_and_extract_android(
                             FROM message_revoked mr
                             JOIN message cur ON cur._id = mr.message_row_id
                             LEFT JOIN jid j ON j._id = mr.admin_jid_row_id
-                            WHERE cur.key_id = ?
+                            WHERE cur._id = ?
                             LIMIT 1
                         """,
-                            (r["stanza_id"],),
+                            (r["_current_revoked_id"],),
                         ).fetchone()
                         if rev_info:
                             admin_jid = rev_info[2]
@@ -1920,6 +2038,9 @@ def diff_and_extract_android(
         except Exception:
             progress.finish({"deleted": len(extracted_rows), "revoked": 0})
             raise
+
+        if has_attachment_bindings:
+            _hydrate_archived_attachments(conn, extracted_rows)
 
     logger.debug(f"Android diff completed: {len(extracted_rows)} candidates for preservation.")
     return extracted_rows
@@ -3532,6 +3653,8 @@ def preserve_deleted_messages(
     archive_db_path: str,
     platform: str,
     logger: logging.Logger,
+    *,
+    managed=False,
 ) -> PreservationResult:
     """
     High-level orchestrator: verifies account match, diffs old and new databases,
@@ -3557,7 +3680,13 @@ def preserve_deleted_messages(
     logger.info("Checking for deleted or revoked messages against previous database snapshot...")
     extracted_calls: list[dict] = []
     if platform == "android":
-        extracted = diff_and_extract_android(old_db_path, new_db_path, archive_db_path, logger)
+        extracted = diff_and_extract_android(
+            old_db_path,
+            new_db_path,
+            archive_db_path,
+            logger,
+            managed=managed,
+        )
         extracted_calls = diff_and_extract_android_calls(
             old_db_path, new_db_path, archive_db_path, logger
         )
@@ -3578,6 +3707,8 @@ def preserve_deleted_messages(
             return PreservationResult(messages=0, chats=0)
 
     with contextlib.closing(open_preservation_db(output_root)) as pres_conn:
+        if managed:
+            match_managed_history_keys(pres_conn, extracted)
         res = (
             record_preserved_messages(pres_conn, extracted, platform, logger)
             if extracted
@@ -3593,6 +3724,8 @@ def preserve_incremental_deletions(
     verified_ids: list[int],
     output_root: str,
     logger: logging.Logger,
+    *,
+    managed=False,
 ) -> int:
     """
     Extract and preserve messages being deleted during incremental merge
@@ -3805,6 +3938,15 @@ def preserve_incremental_deletions(
 
     sub_chunk_size = 500
     cur = conn.cursor()
+    if managed:
+        chats, senders = _managed_history_identities(conn)
+        conn.create_function(
+            "retained_contact", 1, lambda cid: chats.get(cid, (None, None))[1], deterministic=True
+        )
+        conn.create_function("retained_sender", 1, senders.get, deterministic=True)
+        chat_jid_sql = "retained_contact(m.chat_row_id)"
+        sender_jid_sql = "retained_sender(m.sender_jid_row_id)"
+
     for sc_idx in range(0, len(verified_ids), sub_chunk_size):
         sub_ids = verified_ids[sc_idx : sc_idx + sub_chunk_size]
         ph = ", ".join("?" for _ in sub_ids)
@@ -3942,5 +4084,7 @@ def preserve_incremental_deletions(
     )
 
     with contextlib.closing(open_preservation_db(output_root)) as pres_conn:
+        if managed:
+            match_managed_history_keys(pres_conn, extracted_rows)
         res = record_preserved_messages(pres_conn, extracted_rows, "android", logger)
         return res.messages

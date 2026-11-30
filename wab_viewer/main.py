@@ -42,6 +42,7 @@ from .db_cache import (
 )
 from .fts import _clear_fts_index
 from .preserved import _detect_preserved_db
+from .preserved_routes import refresh_retained_routes
 from .queries.sql_builder import (
     build_viewer_queries,
     detect_schema_capabilities,
@@ -57,6 +58,18 @@ def parse_args():
     p = argparse.ArgumentParser(description="Browse archived WhatsApp chats")
     p.add_argument(
         "output_root", nargs="?", default=None, help="Path to the archive output directory"
+    )
+    p.add_argument(
+        "--collection",
+        metavar="DIRECTORY",
+        help="Open the immediate account archives in this directory using one Viewer",
+    )
+    p.add_argument(
+        "--archive",
+        action="append",
+        default=[],
+        metavar="DIRECTORY",
+        help="Add a second or subsequent explicit archive root to the positional archive root (repeatable)",
     )
     p.add_argument("--port", type=int, default=5000, help="Port to listen on (default: 5000)")
     p.add_argument("--host", default="127.0.0.1", help="Host to bind to (default: 127.0.0.1)")
@@ -80,8 +93,10 @@ def parse_args():
         "--version", action="version", version=f"WhatsApp Backup Tools - Viewer v{get_version()}"
     )
     args = p.parse_args()
-    if not args.output_root:
-        p.error("output_root is required")
+    if args.collection and (args.output_root or args.archive):
+        p.error("--collection cannot be combined with explicit archive roots")
+    if not args.collection and not args.output_root:
+        p.error("output_root or --collection is required")
     return args
 
 
@@ -179,16 +194,33 @@ def create_app(output_root: Path, rescan: bool = False, base_path: str = ""):
         print(f"[wab_viewer] Source DB: {source_type} at {wa_db_path}")
 
         _ensure_writable(Path(wa_db_path))
-        _ensure_wa_indexes(wa_db_path)
+        # Both imported accounts and standalone replays carry their import state.
+        managed_archive = (output_root / ".wab-import" / "state.json").is_file()
+        _ensure_wa_indexes(wa_db_path, preserve_rows=managed_archive)
 
         has_prior_stamp = bool(
             cache_conn.execute("SELECT 1 FROM sync_meta WHERE key = 'source_mtime'").fetchone()
         )
-        source_is_changed = bool(rescan or _source_changed(cache_conn, wa_db_path))
+        # Upgrade chat identifiers once: an unmapped LID may share digits with a phone JID.
+        upgrade_contact_ids = (
+            managed_archive
+            and source_type == "android"
+            and not cache_conn.execute(
+                "SELECT 1 FROM sync_meta WHERE key='managed_contact_ids_v1'"
+            ).fetchone()
+        )
+        source_is_changed = bool(
+            rescan or upgrade_contact_ids or _source_changed(cache_conn, wa_db_path)
+        )
         if source_is_changed:
             _clear_fts_index(cache_conn)
             cache_conn.execute("VACUUM")
             _save_source_stamp(cache_conn, wa_db_path)
+            if upgrade_contact_ids:
+                cache_conn.execute(
+                    "INSERT OR REPLACE INTO sync_meta VALUES ('managed_contact_ids_v1','1')"
+                )
+                cache_conn.commit()
             print("[wab_viewer] FTS cache cleared — chats will be indexed on first open")
         else:
             count = cache_conn.execute("SELECT COUNT(*) FROM indexed_chats").fetchone()[0]
@@ -217,7 +249,13 @@ def create_app(output_root: Path, rescan: bool = False, base_path: str = ""):
         caps=caps,
         queries=queries,
     )
+    if refresh_retained_routes(ctx, force=source_is_changed) and not source_is_changed:
+        _clear_fts_index(cache_conn)
     app.extensions["viewer"] = ctx
+
+    @app.teardown_request
+    def _release_managed_wa(exc):
+        ctx.release_managed_wa(exc)
 
     @app.teardown_appcontext
     def _close_wa_conn(exc):
@@ -284,18 +322,38 @@ def main():
                     stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
     print(f"=== WhatsApp Backup Tools - Viewer v{get_version()} ===")
-    raw_path = args.output_root
-    output_root = Path(raw_path).expanduser().resolve()
-
-    validate_output_root(output_root)
-
     log_level = logging.INFO if args.verbose else logging.ERROR
     logging.getLogger("werkzeug").setLevel(log_level)
 
-    print(f"[wab_viewer] Opening archive: {output_root}")
-
     base_path = normalize_base_path(getattr(args, "base_path", ""))
-    app = create_app(output_root, rescan=args.rescan, base_path=base_path)
+    if args.collection or args.archive:
+        from .archive_collection import create_collection_app, discover_archives
+
+        try:
+            roots = (
+                discover_archives(Path(args.collection))
+                if args.collection
+                else [Path(path) for path in [args.output_root, *args.archive]]
+            )
+            print(f"[wab_viewer] Opening collection of {len(roots)} archive(s)")
+            app = create_collection_app(roots, rescan=args.rescan, base_path=base_path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        output_root = Path(args.output_root).expanduser().resolve()
+        validate_output_root(output_root)
+        print(f"[wab_viewer] Opening archive: {output_root}")
+        from wab_archiver.managed_ios import HISTORY
+
+        if (output_root / HISTORY).exists():
+            from .archive_collection import create_collection_app
+
+            app = create_collection_app(
+                [output_root], rescan=args.rescan, base_path=base_path, direct=True
+            )
+        else:
+            app = create_app(output_root, rescan=args.rescan, base_path=base_path)
 
     url = f"http://{args.host}:{args.port}{base_path}"
     print(f"[wab_viewer] Starting server at {url}")

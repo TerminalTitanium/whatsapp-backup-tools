@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from .managed_contacts import managed_source, prepare_managed_contacts
+
 
 def get_cache_db_path(output_root: Path) -> Path:
     return output_root / ".wa_viewer.db"
@@ -84,7 +86,7 @@ VALID_PREF_VALUES = {
 GALLERY_PAGE_SIZE = 100
 
 
-def _ensure_wa_indexes(wa_db_path: Path) -> None:
+def _ensure_wa_indexes(wa_db_path: Path, *, preserve_rows: bool = False) -> None:
     try:
         conn = sqlite3.connect(str(wa_db_path))
     except sqlite3.OperationalError as e:
@@ -262,14 +264,14 @@ def _ensure_wa_indexes(wa_db_path: Path) -> None:
                         "ON call_log(group_jid_row_id, timestamp)"
                     )
 
-        # Database self-healing for Android: sanitize empty phantom messages and re-hide empty shadow chats
+        # Legacy Android archives clean up empty messages and their chat pointers on open.
         has_android_msg = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message'"
         ).fetchone()
         has_android_chat = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat'"
         ).fetchone()
-        if has_android_msg and has_android_chat:
+        if has_android_msg and has_android_chat and not preserve_rows:
             try:
                 has_mm = bool(
                     conn.execute(
@@ -330,7 +332,11 @@ def _open_cache_db(output_root: Path) -> sqlite3.Connection:
     cache_path = get_cache_db_path(output_root)
     _ensure_writable(cache_path)
     try:
-        conn = sqlite3.connect(str(cache_path), check_same_thread=False)
+        # The Viewer shares this connection across HTTP workers. CPython 3.12's
+        # statement cache can return incomplete/wrong rows when workers execute
+        # the same cached statement simultaneously. Private request connections
+        # retain normal statement caching.
+        conn = sqlite3.connect(str(cache_path), check_same_thread=False, cached_statements=0)
         conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -442,6 +448,9 @@ def _save_source_stamp(cache_conn: sqlite3.Connection, source_path: str):
 def _ensure_jid_map_resolved(
     conn: sqlite3.Connection,
     archive_conn: sqlite3.Connection | None,
+    *,
+    managed: bool | None = None,
+    managed_resolution=None,
 ) -> None:
     """Populate temporary lookup tables for resolved JIDs, LIDs, and contacts."""
     try:
@@ -461,6 +470,13 @@ def _ensure_jid_map_resolved(
     conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS _contacts_resolved (clean_number TEXT PRIMARY KEY, display_name TEXT, folder TEXT)"
     )
+
+    if managed is None:
+        database = conn.execute("PRAGMA database_list").fetchone()[2]
+        managed = bool(database and managed_source(database))
+    if managed:
+        prepare_managed_contacts(conn, archive_conn, managed_resolution)
+        return
 
     # 1. Populate _contacts_resolved from attached arch.contacts or archive_conn
     has_arch_contacts = False
@@ -859,7 +875,9 @@ def open_and_migrate_archive_db(
 ) -> tuple[sqlite3.Connection, bool]:
     """Open .wa_media_archiver.db, ensure tables/migrations, and report if recent cache cleared."""
     _ensure_writable(archive_db_path)
-    archive_conn = sqlite3.connect(str(archive_db_path), check_same_thread=False)
+    archive_conn = sqlite3.connect(
+        str(archive_db_path), check_same_thread=False, cached_statements=0
+    )
     archive_conn.execute("PRAGMA journal_mode = WAL")
     archive_conn.execute("PRAGMA busy_timeout = 5000")
     archive_conn.row_factory = sqlite3.Row
